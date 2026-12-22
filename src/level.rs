@@ -20,7 +20,6 @@ pub enum Cell {
 pub enum Prop {
     Lamp,
     Fan,
-    Barrel,
     Sign(u8),
 }
 
@@ -41,6 +40,9 @@ pub struct Level {
     pub start: Vec2,
     pub exit: Vec2,
     pub guards: Vec<Vec2>,
+    pub barrels: Vec<Vec2>,
+    /// Tile de abajo a la izquierda de cada caja de 2x2.
+    pub crates: Vec<IVec2>,
     pub props: Vec<(Prop, Vec2)>,
     cells: Vec<Cell>,
 }
@@ -70,6 +72,8 @@ impl Level {
             start: Vec2::ZERO,
             exit: Vec2::ZERO,
             guards: vec![],
+            barrels: vec![],
+            crates: vec![],
             props: vec![],
             cells: vec![Cell::Empty; (width * height) as usize],
         };
@@ -91,9 +95,19 @@ impl Level {
                     'E' => level.guards.push(feet),
                     'L' => level.props.push((Prop::Lamp, feet)),
                     'F' => level.props.push((Prop::Fan, feet)),
-                    'B' => level.props.push((Prop::Barrel, feet)),
+                    'B' => level.barrels.push(feet),
                     '1'..='9' => level.props.push((Prop::Sign(ch as u8 - b'0'), feet)),
                     _ => {}
+                }
+            }
+        }
+        // De abajo hacia arriba y de izquierda a derecha, cada tile de caja sin dueño inicia una nueva.
+        let mut taken = std::collections::HashSet::new();
+        for y in 0..height {
+            for x in 0..width {
+                if level.cell(x, y) == Cell::Crate && !taken.contains(&(x, y)) {
+                    taken.extend([(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]);
+                    level.crates.push(IVec2::new(x, y));
                 }
             }
         }
@@ -112,6 +126,16 @@ impl Level {
             Cell::Empty
         } else {
             self.cells[(y * self.width + x) as usize]
+        }
+    }
+
+    /// Pone o saca una caja de 2x2 de la grilla.
+    pub fn set_crate(&mut self, corner: IVec2, present: bool) {
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (x, y) = (corner.x + dx, corner.y + dy);
+            if x >= 0 && x < self.width && y >= 0 && y < self.height {
+                self.cells[(y * self.width + x) as usize] = if present { Cell::Crate } else { Cell::Empty };
+            }
         }
     }
 
@@ -135,7 +159,7 @@ impl Level {
     }
 
     /// `pos` es el punto entre los pies. `size` es el tamaño de la caja de colisión.
-    fn overlaps(&self, pos: Vec2, size: Vec2) -> bool {
+    pub fn overlaps(&self, pos: Vec2, size: Vec2) -> bool {
         let e = 0.001;
         let lo = tile_of(Vec2::new(pos.x - size.x / 2.0 + e, pos.y + e));
         let hi = tile_of(Vec2::new(pos.x + size.x / 2.0 - e, pos.y + size.y - e));

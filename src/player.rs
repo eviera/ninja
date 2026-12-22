@@ -8,7 +8,9 @@ use crate::{
     level::{Cell, Level},
 };
 
+/// Caja de colisión parado y agachado.
 pub const SIZE: Vec2 = Vec2::new(16.0, 46.0);
+const CROUCH_SIZE: Vec2 = Vec2::new(16.0, 30.0);
 
 // --- Sensación del movimiento (píxeles y segundos). Tocar acá para ajustar. ---
 const RUN_SPEED: f32 = 205.0;
@@ -62,10 +64,19 @@ pub enum Event {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cut {
+    /// De arriba hacia abajo.
+    Down,
+    /// Diagonal, de arriba adelante hacia abajo atrás.
+    Cross,
+    /// Barrido a lo ancho, agachado.
+    Low,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Slash {
     pub t: f32,
-    /// 0 = descendente, 1 = ascendente.
-    pub kind: usize,
+    pub kind: Cut,
     /// Cambia con cada corte: evita golpear dos veces al mismo enemigo.
     pub id: u32,
 }
@@ -78,6 +89,7 @@ pub struct Player {
     pub vel: Vec2,
     pub facing: f32,
     pub grounded: bool,
+    pub crouching: bool,
     pub hp: f32,
     pub shurikens: u32,
     pub max_shurikens: u32,
@@ -96,7 +108,7 @@ pub struct Player {
     throwing: f32,
     throw_cooldown: f32,
     attack_buffer: f32,
-    combo: usize,
+    combo: Cut,
     combo_window: f32,
     slash_id: u32,
     hurt: f32,
@@ -116,6 +128,7 @@ impl Player {
             vel: Vec2::ZERO,
             facing: 1.0,
             grounded: true,
+            crouching: false,
             hp: MAX_HP,
             shurikens: 5,
             max_shurikens: 5,
@@ -133,7 +146,7 @@ impl Player {
             throwing: 0.0,
             throw_cooldown: 0.0,
             attack_buffer: 0.0,
-            combo: 0,
+            combo: Cut::Down,
             combo_window: 0.0,
             slash_id: 0,
             hurt: 0.0,
@@ -150,12 +163,18 @@ impl Player {
         self.hp <= 0.0
     }
 
-    pub fn center(&self) -> Vec2 {
-        self.pos + Vec2::Y * SIZE.y / 2.0
+    fn size(&self) -> Vec2 {
+        if self.crouching { CROUCH_SIZE } else { SIZE }
     }
 
     pub fn hitbox(&self) -> Rect {
-        Rect::from_center_size(self.center(), SIZE)
+        let size = self.size();
+        Rect::from_center_size(self.pos + Vec2::Y * size.y / 2.0, size)
+    }
+
+    /// De dónde sale el shuriken.
+    pub fn throw_origin(&self) -> Vec2 {
+        self.pos + Vec2::new(10.0 * self.facing, if self.crouching { 20.0 } else { 31.0 })
     }
 
     pub fn step(&mut self, input: Controls, level: &Level, dt: f32, events: &mut Vec<Event>) {
@@ -182,6 +201,7 @@ impl Player {
         let input = if dead || self.hurt > 0.0 { Controls::default() } else { input };
 
         self.recharge_shurikens(dt, events);
+        self.crouch(input, level);
         self.run(input, dead, dt);
         self.jump(input, events);
         self.fall(input, dt);
@@ -189,7 +209,8 @@ impl Player {
 
         let was_grounded = self.grounded;
         let speed = self.vel.y;
-        let contacts = level.move_body(&mut self.pos, &mut self.vel, SIZE, dt, self.drop > 0.0);
+        let size = self.size();
+        let contacts = level.move_body(&mut self.pos, &mut self.vel, size, dt, self.drop > 0.0);
         self.grounded = contacts.ground;
         if self.grounded {
             self.coyote = COYOTE;
@@ -221,12 +242,21 @@ impl Player {
         }
     }
 
+    fn crouch(&mut self, input: Controls, level: &Level) {
+        // Un corte o un lanzamiento termina en la postura en que empezó.
+        let busy = self.slash.is_some() || self.throwing > 0.0;
+        let want = if busy { self.crouching } else { input.down };
+        let stuck = self.crouching && level.overlaps(self.pos, SIZE);
+        self.crouching = self.grounded && !self.is_dead() && (want || stuck);
+    }
+
     fn run(&mut self, input: Controls, dead: bool, dt: f32) {
-        let target = input.x * RUN_SPEED;
+        // Agachado frena, pero puede darse vuelta.
+        let target = if self.crouching { 0.0 } else { input.x * RUN_SPEED };
         let accel = if !self.grounded {
             // En el aire, sin tocar nada, se conserva casi toda la velocidad.
             if input.x == 0.0 { AIR_ACCEL * 0.55 } else { AIR_ACCEL }
-        } else if input.x == 0.0 || target * self.vel.x < 0.0 {
+        } else if target == 0.0 || target * self.vel.x < 0.0 {
             GROUND_BRAKE
         } else {
             GROUND_ACCEL
@@ -299,7 +329,11 @@ impl Player {
         }
         if self.attack_buffer > 0.0 && self.slash.is_none() {
             self.attack_buffer = 0.0;
-            self.combo = if self.combo_window > 0.0 { 1 - self.combo } else { 0 };
+            self.combo = match self.combo {
+                _ if self.crouching => Cut::Low,
+                Cut::Down if self.combo_window > 0.0 => Cut::Cross,
+                _ => Cut::Down,
+            };
             self.slash_id += 1;
             self.throwing = 0.0;
             if input.x != 0.0 {
@@ -346,7 +380,7 @@ impl Player {
             return None;
         }
         let a = self.pos + Vec2::new(-8.0 * self.facing, 0.0);
-        let b = self.pos + Vec2::new(50.0 * self.facing, 64.0);
+        let b = self.pos + Vec2::new(50.0 * self.facing, if slash.kind == Cut::Low { 34.0 } else { 64.0 });
         Some((slash.id, Rect::from_corners(a, b)))
     }
 
@@ -415,15 +449,21 @@ impl Player {
             return at(ninja::HURT, 0);
         }
         if let (Some(slash), Some(i)) = (self.slash, self.slash_frame()) {
-            let clips = if self.grounded {
-                [ninja::SLASH1, ninja::SLASH2]
-            } else {
-                [ninja::AIR_SLASH1, ninja::AIR_SLASH2]
+            let clip = match (slash.kind, self.grounded) {
+                (Cut::Low, _) => ninja::CROUCH_SLASH,
+                (Cut::Down, true) => ninja::SLASH1,
+                (Cut::Down, false) => ninja::AIR_SLASH1,
+                (Cut::Cross, true) => ninja::SLASH2,
+                (Cut::Cross, false) => ninja::AIR_SLASH2,
             };
-            return at(clips[slash.kind], i);
+            return at(clip, i);
         }
         if self.throwing > 0.0 {
-            return at(ninja::THROW, ((1.0 - self.throwing / THROW_TIME) * 3.4) as usize);
+            let clip = if self.crouching { ninja::CROUCH_THROW } else { ninja::THROW };
+            return at(clip, ((1.0 - self.throwing / THROW_TIME) * 3.4) as usize);
+        }
+        if self.crouching {
+            return cycle(ninja::CROUCH, 3.0);
         }
         if self.flip > 0.0 {
             return at(ninja::FLIP, ((1.0 - self.flip / FLIP_TIME) * 6.0) as usize);

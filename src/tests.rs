@@ -1,13 +1,17 @@
 //! Pruebas de la simulación, sin ventana ni gráficos.
 
-use bevy::math::Vec2;
+use std::time::Duration;
+
+use bevy::{math::Vec2, prelude::*, time::TimeUpdateStrategy};
 
 use crate::{
     bot,
-    controls::Controls,
+    controls::{Controls, MenuInput},
+    game::{GamePlugin, Shuriken},
     guard::{self, Guard},
     level::Level,
-    player::{Event, MAX_HP, Player},
+    objects::{Barrel, Crate, Goo},
+    player::{Cut, Event, MAX_HP, Player},
     view::canvas_for,
 };
 
@@ -268,4 +272,167 @@ fn the_factory_can_be_finished() {
         }
     }
     panic!("el bot llegó solo hasta la columna {} de {}", far / 16.0, level.width);
+}
+
+#[test]
+fn crouching_lowers_the_body_and_stops_running() {
+    let mut sim = Sim::new();
+    let tall = sim.p.hitbox().height();
+    let start = sim.p.pos.x;
+    sim.run(
+        0.5,
+        Controls {
+            down: true,
+            x: 1.0,
+            ..Default::default()
+        },
+    );
+    assert!(sim.p.crouching && sim.p.hitbox().height() < tall * 0.7);
+    assert!((sim.p.pos.x - start).abs() < 1.0);
+    sim.run(
+        0.02,
+        Controls {
+            down: true,
+            attack: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(sim.p.slash.map(|s| s.kind), Some(Cut::Low));
+    sim.run(0.5, Controls::default());
+    assert!(!sim.p.crouching);
+}
+
+#[test]
+fn standing_combo_only_cuts_downwards() {
+    let mut sim = Sim::new();
+    let mut cuts = vec![];
+    for _ in 0..3 {
+        sim.run(
+            0.02,
+            Controls {
+                attack: true,
+                ..Default::default()
+            },
+        );
+        cuts.push(sim.p.slash.unwrap().kind);
+        sim.run(0.3, Controls::default());
+    }
+    assert_eq!(cuts, [Cut::Down, Cut::Cross, Cut::Down]);
+}
+
+/// El juego completo sin ventana, sobre un nivel de prueba.
+struct World(App);
+
+impl World {
+    fn new(rows: &str) -> Self {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, GamePlugin))
+            .init_resource::<Controls>()
+            .init_resource::<MenuInput>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 120.0)))
+            .insert_resource(Level::parse(rows));
+        app.update();
+        Self(app)
+    }
+
+    fn run(&mut self, seconds: f32, input: Controls) {
+        *self.0.world_mut().resource_mut::<Controls>() = input;
+        for _ in 0..(seconds / DT) as i32 {
+            self.0.update();
+        }
+    }
+
+    fn count<T: Component>(&mut self) -> usize {
+        self.0.world_mut().query::<&T>().iter(self.0.world()).count()
+    }
+
+    fn one<T: Component + Clone>(&mut self) -> T {
+        self.0.world_mut().query::<&T>().single(self.0.world()).unwrap().clone()
+    }
+}
+
+const ATTACK: Controls = Controls {
+    attack: true,
+    x: 0.0,
+    down: false,
+    jump_held: false,
+    jump: false,
+    throw: false,
+};
+const THROW: Controls = Controls {
+    attack: false,
+    throw: true,
+    ..ATTACK
+};
+
+#[test]
+fn katana_and_shuriken_break_crates() {
+    let row = "#..........#
+#..........#
+#..........#
+#..........#
+#....XX....#
+#..P.XX....#
+############";
+    for input in [ATTACK, THROW, Controls { down: true, ..THROW }] {
+        let mut w = World::new(row);
+        assert_eq!(w.count::<Crate>(), 1);
+        w.run(0.4, input);
+        assert_eq!((w.count::<Crate>(), w.count::<Shuriken>()), (0, 0), "{input:?}");
+        let level = w.0.world().resource::<Level>();
+        assert!(!level.solid(5, 1) && !level.solid(6, 2), "deja el paso libre");
+    }
+}
+
+#[test]
+fn stacked_crate_falls_when_the_lower_one_breaks() {
+    let mut w = World::new(
+        "#..........#
+#..........#
+#......XX..#
+#......XX..#
+#......XX..#
+#..P...XX..#
+############",
+    );
+    w.run(1.2, THROW);
+    assert_eq!(w.count::<Crate>(), 1);
+    let level = w.0.world().resource::<Level>();
+    assert!(level.solid(7, 1) && level.solid(8, 2) && !level.solid(7, 3));
+}
+
+#[test]
+fn toxic_barrels_explode_chain_and_burn_guards_but_not_from_afar() {
+    let mut w = World::new(
+        "#..............................#
+#..............................#
+#..............................#
+#..............................#
+#..P..............B.BE.........#
+################################",
+    );
+    w.run(1.0, THROW);
+    let hp = w.one::<Guard>().hp;
+    assert!(hp < 4, "guardia herido: {hp}");
+    w.run(0.3, Controls::default());
+    assert_eq!(w.count::<Barrel>(), 0, "explotan los dos");
+    assert!(w.count::<Goo>() > 0);
+    w.run(3.5, Controls::default());
+    assert_eq!(w.count::<Goo>(), 0, "el líquido se seca");
+}
+
+#[test]
+fn toxic_barrels_hurt_a_careless_ninja() {
+    let mut w = World::new(
+        "#..............#
+#..............#
+#..............#
+#..............#
+#..P.B.........#
+################",
+    );
+    w.run(0.2, ATTACK);
+    assert_eq!(w.one::<Player>().hp, MAX_HP, "la mecha da un respiro");
+    w.run(0.5, Controls::default());
+    assert!(w.one::<Player>().hp < MAX_HP);
 }

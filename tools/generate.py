@@ -59,6 +59,7 @@ def main():
         wall_window=world.back_wall(True), column=world.column(), lamp=world.lamp(),
         fan=sheet([world.fan(i) for i in range(4)], 4), barrel=world.barrel(), exit=world.exit_door(),
         shuriken=sheet([world.shuriken(i) for i in range(4)], 4), hud_frame=world.hud_frame(),
+        crate=world.crate(), goo=sheet(world.goo(), 4), explosion=sheet([world.explosion(i) for i in range(6)], 6),
         hud_shuriken=world.shuriken_icons(), font=world.font(),
     )
     for name, img in images.items():

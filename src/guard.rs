@@ -51,6 +51,8 @@ pub struct Guard {
     pub t: f32,
     /// Brillo blanco al recibir un golpe.
     pub flash: f32,
+    /// Tiempo hasta que el líquido tóxico puede volver a quemarlo.
+    pub burn: f32,
     /// Último corte de katana recibido, para no contarlo dos veces.
     pub last_slash: u32,
     /// El golpe en curso ya conectó.
@@ -70,6 +72,7 @@ impl Guard {
             mode: Mode::Patrol,
             t: 0.0,
             flash: 0.0,
+            burn: 0.0,
             last_slash: 0,
             landed: false,
             home: pos.x,
@@ -120,6 +123,7 @@ impl Guard {
     pub fn step(&mut self, target: Option<Vec2>, level: &Level, dt: f32, events: &mut Vec<Event>) {
         self.t += dt;
         self.flash = (self.flash - dt).max(0.0);
+        self.burn = (self.burn - dt).max(0.0);
         let mut walk = 0.0;
         match self.mode {
             Mode::Patrol | Mode::Look => {

@@ -8,7 +8,7 @@ use crate::{
     player::{self, Player},
 };
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 21] = [
     "jump",
     "double_jump",
     "land",
@@ -27,6 +27,9 @@ const NAMES: [&str; 18] = [
     "death",
     "win",
     "pause",
+    "crate_break",
+    "barrel_hit",
+    "explosion",
 ];
 
 #[derive(Resource)]
@@ -69,6 +72,9 @@ fn play(mut fx: MessageReader<Fx>, sounds: Res<Sounds>, player: Query<&Player>, 
             Fx::Hit(at, _) => ("hit", at),
             Fx::GuardDown(at, _) => ("enemy_death", at),
             Fx::Clink(at, _) => ("clink", at),
+            Fx::CrateBroken(at) => ("crate_break", at),
+            Fx::BarrelHit(at) => ("barrel_hit", at),
+            Fx::Explosion(at) => ("explosion", at),
             Fx::Won => ("win", ear),
             Fx::Pause => ("pause", ear),
         };

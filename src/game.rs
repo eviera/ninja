@@ -6,6 +6,7 @@ use crate::{
     controls::{Controls, MenuInput},
     guard::{self, Guard},
     level::{Level, TILE},
+    objects::{self, Barrel, Crate, Goo},
     player::{self, Player},
 };
 
@@ -38,6 +39,9 @@ pub enum Fx {
     Hit(Vec2, f32),
     GuardDown(Vec2, f32),
     Clink(Vec2, f32),
+    CrateBroken(Vec2),
+    BarrelHit(Vec2),
+    Explosion(Vec2),
     Won,
     Pause,
 }
@@ -70,7 +74,16 @@ impl Plugin for GamePlugin {
                 (
                     remember_positions,
                     count_hitstop,
-                    (step_player, step_guards, step_shurikens, slash_guards, finish)
+                    (
+                        step_player,
+                        step_guards,
+                        step_shurikens,
+                        slash_things,
+                        objects::step_crates,
+                        objects::step_barrels,
+                        objects::step_goo,
+                        finish,
+                    )
                         .chain()
                         .run_if(running),
                 )
@@ -88,9 +101,19 @@ fn count_hitstop(time: Res<Time>, mut stop: ResMut<Hitstop>) {
 }
 
 fn spawn_actors(mut commands: Commands, level: Res<Level>) {
+    populate(&mut commands, &level);
+}
+
+fn populate(commands: &mut Commands, level: &Level) {
     commands.spawn((Player::new(level.start), Transient));
     for &pos in &level.guards {
         commands.spawn((Guard::new(pos), Transient));
+    }
+    for &corner in &level.crates {
+        commands.spawn((Crate::new(corner), Transient));
+    }
+    for &pos in &level.barrels {
+        commands.spawn((Barrel::new(pos), Transient));
     }
 }
 
@@ -102,7 +125,7 @@ fn menu(
     mut exit: MessageWriter<AppExit>,
     mut commands: Commands,
     old: Query<Entity, With<Transient>>,
-    level: Res<Level>,
+    mut level: ResMut<Level>,
 ) {
     let mut restart = false;
     match *phase {
@@ -130,14 +153,23 @@ fn menu(
     }
     if restart {
         old.iter().for_each(|e| commands.entity(e).despawn());
-        spawn_actors(commands, level);
+        *level = Level::factory();
+        populate(&mut commands, &level);
         controls.clear_presses();
         *phase = Phase::Playing;
     }
 }
 
 /// Va siempre, incluso en pausa: así el dibujo interpolado queda quieto.
-fn remember_positions(mut players: Query<&mut Player>, mut guards: Query<&mut Guard>, mut stars: Query<&mut Shuriken>) {
+fn remember_positions(
+    mut players: Query<&mut Player>,
+    mut guards: Query<&mut Guard>,
+    mut stars: Query<&mut Shuriken>,
+    mut crates: Query<&mut Crate>,
+    mut goo: Query<&mut Goo>,
+) {
+    crates.iter_mut().for_each(|mut c| c.prev = c.pos);
+    goo.iter_mut().for_each(|mut g| g.prev = g.pos);
     players.iter_mut().for_each(|mut p| p.prev = p.pos);
     guards.iter_mut().for_each(|mut g| g.prev = g.pos);
     stars.iter_mut().for_each(|mut s| s.prev = s.pos);
@@ -155,7 +187,7 @@ fn step_player(
     player.step(controls.take(), &level, time.delta_secs(), &mut events);
     for event in events {
         if event == player::Event::Throw {
-            let pos = player.pos + Vec2::new(10.0 * player.facing, 33.0);
+            let pos = player.throw_origin();
             commands.spawn((
                 Shuriken {
                     pos,
@@ -201,20 +233,28 @@ fn step_guards(
 }
 
 fn step_shurikens(
-    level: Res<Level>,
+    mut level: ResMut<Level>,
     time: Res<Time>,
     mut stars: Query<(Entity, &mut Shuriken)>,
     mut guards: Query<&mut Guard>,
+    mut barrels: Query<&mut Barrel>,
+    crates: Query<(Entity, &Crate)>,
     mut fx: MessageWriter<Fx>,
     mut commands: Commands,
 ) {
+    let mut broken = Vec::new();
     for (entity, mut star) in &mut stars {
         star.age += time.delta_secs();
         star.pos.x += star.dir * SHURIKEN_SPEED * time.delta_secs();
-        let area = Rect::from_center_size(star.pos, Vec2::splat(8.0));
-        let hit = guards.iter_mut().find(|g| !g.is_dead() && !g.hitbox().intersect(area).is_empty());
-        if let Some(mut guard) = hit {
+        let area = Rect::from_center_size(star.pos, Vec2::splat(7.0));
+        let touches = |r: Rect| !r.intersect(area).is_empty();
+        if let Some(mut guard) = guards.iter_mut().find(|g| !g.is_dead() && touches(g.hitbox())) {
             strike(&mut guard, SHURIKEN_DAMAGE, star.dir, star.pos, &mut fx);
+        } else if let Some(mut barrel) = barrels.iter_mut().find(|b| !b.is_lit() && touches(b.hitbox())) {
+            barrel.light(objects::FUSE, &mut fx);
+        } else if let Some((id, c)) = crates.iter().find(|(id, c)| !broken.contains(id) && touches(c.hitbox())) {
+            broken.push(id);
+            c.shatter(id, &mut level, &mut commands, &mut fx);
         } else if level.solid_at(star.pos) {
             fx.write(Fx::Clink(star.pos, star.dir));
         } else if star.age < SHURIKEN_LIFE {
@@ -224,10 +264,20 @@ fn step_shurikens(
     }
 }
 
-fn slash_guards(player: Single<&Player>, mut guards: Query<&mut Guard>, mut stop: ResMut<Hitstop>, mut fx: MessageWriter<Fx>) {
+fn slash_things(
+    player: Single<&Player>,
+    mut level: ResMut<Level>,
+    mut guards: Query<&mut Guard>,
+    mut barrels: Query<&mut Barrel>,
+    crates: Query<(Entity, &Crate)>,
+    mut stop: ResMut<Hitstop>,
+    mut fx: MessageWriter<Fx>,
+    mut commands: Commands,
+) {
     let Some((id, area)) = player.slash_hitbox() else { return };
+    let touches = |r: Rect| !r.intersect(area).is_empty();
     for mut guard in &mut guards {
-        if guard.is_dead() || guard.last_slash == id || guard.hitbox().intersect(area).is_empty() {
+        if guard.is_dead() || guard.last_slash == id || !touches(guard.hitbox()) {
             continue;
         }
         guard.last_slash = id;
@@ -235,9 +285,21 @@ fn slash_guards(player: Single<&Player>, mut guards: Query<&mut Guard>, mut stop
         let killed = strike(&mut guard, KATANA_DAMAGE, player.facing, at, &mut fx);
         stop.0 = if killed { 0.09 } else { 0.055 };
     }
+    for mut barrel in &mut barrels {
+        if !barrel.is_lit() && touches(barrel.hitbox()) {
+            barrel.light(objects::FUSE, &mut fx);
+            stop.0 = stop.0.max(0.04);
+        }
+    }
+    for (entity, c) in &crates {
+        if touches(c.hitbox()) {
+            c.shatter(entity, &mut level, &mut commands, &mut fx);
+            stop.0 = stop.0.max(0.04);
+        }
+    }
 }
 
-fn strike(guard: &mut Guard, damage: i32, dir: f32, at: Vec2, fx: &mut MessageWriter<Fx>) -> bool {
+pub fn strike(guard: &mut Guard, damage: i32, dir: f32, at: Vec2, fx: &mut MessageWriter<Fx>) -> bool {
     let killed = guard.take_hit(damage, dir);
     fx.write(Fx::Hit(at, dir));
     if killed {

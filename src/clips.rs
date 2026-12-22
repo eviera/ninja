@@ -17,7 +17,7 @@ pub const FONT_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?.,:-+/ÁÉÍ
 
 pub mod ninja {
     use super::Clip;
-    pub const ROWS: u32 = 7;
+    pub const ROWS: u32 = 8;
     pub const IDLE: Clip = Clip { first: 0, len: 6 };
     pub const RUN: Clip = Clip { first: 6, len: 8 };
     pub const JUMP: Clip = Clip { first: 14, len: 2 };
@@ -29,8 +29,11 @@ pub mod ninja {
     pub const AIR_SLASH1: Clip = Clip { first: 35, len: 5 };
     pub const AIR_SLASH2: Clip = Clip { first: 40, len: 5 };
     pub const THROW: Clip = Clip { first: 45, len: 3 };
-    pub const HURT: Clip = Clip { first: 48, len: 1 };
-    pub const DEATH: Clip = Clip { first: 49, len: 4 };
+    pub const CROUCH: Clip = Clip { first: 48, len: 2 };
+    pub const CROUCH_SLASH: Clip = Clip { first: 50, len: 5 };
+    pub const CROUCH_THROW: Clip = Clip { first: 55, len: 3 };
+    pub const HURT: Clip = Clip { first: 58, len: 1 };
+    pub const DEATH: Clip = Clip { first: 59, len: 4 };
 }
 
 pub mod guard {

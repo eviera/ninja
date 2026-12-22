@@ -7,6 +7,7 @@ mod game;
 mod guard;
 mod hud;
 mod level;
+mod objects;
 mod player;
 mod view;
 

@@ -119,22 +119,14 @@ def crate():
         c.rect(x, y, 3, 3, rgb("#6a7793"))
         c.set(x, y, rgb("#dbe4f5"))
     c.rect(1, 1, 30, 1, rgb("#f0c78a"))
-    out = []
-    for oy in (0, 16):
-        for ox in (0, 16):
-            t = Canvas(T, T)
-            for y in range(T):
-                for x in range(T):
-                    t.px[y * T + x] = c.get(ox + x, oy + y)
-            out.append(t)
-    return out
+    return c
 
 
 def tileset():
     """16 columnas. Filas 0 a 3: bloques por variante. Fila 4: tiles especiales."""
     tiles = [solid_tile(m, v) for v in range(4) for m in range(16)]
     tiles += [catwalk(False, False), catwalk(True, False), catwalk(False, True), catwalk(True, True)]
-    tiles += [toxic(i) for i in range(4)] + [toxic_body()] + crate()
+    tiles += [toxic(i) for i in range(4)] + [toxic_body()]
     tiles += [Canvas(T, T)] * (80 - len(tiles))
     return sheet(tiles, 16)
 
@@ -218,6 +210,12 @@ def skyline():
     return c
 
 
+def haze(c):
+    """Aclara el fondo: el Ninja va de negro y tiene que recortarse contra la pared."""
+    c.px = [mix(p, rgb("#7f90bd"), 0.20) if p[3] else p for p in c.px]
+    return c
+
+
 def back_wall(window):
     """Pared interior, oscura y con poco contraste para que se destaquen los personajes. 128x128."""
     s = 128
@@ -257,7 +255,7 @@ def back_wall(window):
             c.rect(77 + i * 7, 46, 3, 3, rgb(col))
         for y in range(56, 78, 4):
             c.rect(77, y, 24, 1, lo)
-    return c
+    return haze(c)
 
 
 def column():
@@ -270,7 +268,7 @@ def column():
     for y in range(0, 128, 16):
         c.line(5, y, 18, y + 15, rgb("#222940"))
         c.line(18, y, 5, y + 15, rgb("#1a2034"))
-    return c
+    return haze(c)
 
 
 # --- Objetos ------------------------------------------------------------------
@@ -327,6 +325,45 @@ def barrel():
     return c
 
 
+def goo():
+    """Líquido radioactivo: dos gotas, charco y charco que se seca. Cuadros de 16x8."""
+    lit, mid, low = rgb("#e9ff9a"), rgb("#8df04a"), rgb("#2f9e3a")
+    out = []
+    for w, h in ((5, 5), (4, 6)):
+        c = Canvas(16, 8)
+        x, y = 8 - w // 2, 7 - h
+        c.rect(x, y, w, h, mid)
+        for i, j in ((x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)):
+            c.px[j * 16 + i] = CLEAR
+        c.set(x + 1, y + 1, lit)
+        c.rect(x + 1, y + h - 1, w - 2, 1, low)
+        out.append(c)
+    for w in (15, 9):
+        c = Canvas(16, 8)
+        c.rect(8 - w // 2, 6, w, 2, mid)
+        c.rect(8 - w // 2 + 1, 5, w - 2, 1, lit)
+        c.rect(8 - w // 2, 7, w, 1, low)
+        c.set(6, 3, mid)
+        out.append(c)
+    return out
+
+
+def explosion(frame):
+    """Explosión verde de 80x80, seis cuadros."""
+    c = Canvas(80, 80)
+    rnd = random.Random(9)
+    blobs = [(rnd.uniform(0, 2 * math.pi), rnd.uniform(0.3, 1), rnd.uniform(0.5, 1)) for _ in range(16)]
+    grow = (10, 20, 27, 31, 34, 36)[frame]
+    size = (9, 12, 12, 10, 7, 4)[frame]
+    for y in range(80):
+        for x in range(80):
+            k = min(math.hypot(x - 39.5 - math.cos(a) * grow * r, y - 39.5 - math.sin(a) * grow * r) / (size * z) for a, r, z in blobs)
+            if k < 1:
+                heat = k + frame * 0.16
+                c.set(x, y, rgb("#ffffff" if heat < 0.45 else "#e9ff9a" if heat < 0.8 else "#8df04a" if heat < 1.2 else "#2f9e3a"))
+    return c
+
+
 def exit_door():
     c = Canvas(56, 80)
     c.rect(2, 2, 52, 78, rgb("#39425a"))
@@ -347,14 +384,14 @@ def exit_door():
 
 
 def shuriken(frame):
-    c = Canvas(13, 13)
+    c = Canvas(12, 12)
     a0 = math.radians(frame * 22.5)
-    for y in range(13):
-        for x in range(13):
-            dx, dy = x - 6, y - 6
+    for y in range(12):
+        for x in range(12):
+            dx, dy = x - 5.5, y - 5.5
             d = math.hypot(dx, dy)
             a = (math.atan2(dy, dx) + a0) % (math.pi / 2)
-            if 1.1 < d < 5.6 * (1 - 0.72 * a / (math.pi / 2)) + 0.4:
+            if 1.0 < d < 5.05 * (1 - 0.72 * a / (math.pi / 2)) + 0.4:
                 c.set(x, y, rgb("#f4f8ff") if a < 0.45 else rgb("#8fa3c4"))
     c.outline(INK)
     return c
@@ -366,18 +403,20 @@ def hud_frame():
     c = Canvas(124, 18)
     c.rect(18, 3, 104, 12, rgb("#8d9bb8"))
     c.rect(19, 4, 102, 10, rgb("#12151f"))
-    c.rect(1, 1, 16, 16, rgb("#232a4a"))
+    c.rect(1, 1, 16, 16, rgb("#4a5470"))
     c.frame(1, 1, 16, 16, rgb("#8d9bb8"))
-    c.rect(4, 6, 11, 5, rgb("#0d0f1e"))
-    c.rect(7, 7, 7, 3, rgb("#23c8e8"))
-    c.rect(9, 8, 4, 1, rgb("#c9fbff"))
-    c.rect(4, 12, 10, 3, rgb("#e62e40"))
+    c.rect(4, 3, 11, 12, rgb("#14161c"))  # Cabeza encapuchada.
+    c.rect(5, 3, 8, 1, rgb("#454b5a"))
+    c.rect(7, 7, 8, 3, rgb("#eab58c"))
+    c.rect(7, 7, 8, 1, rgb("#b67a57"))
+    c.rect(10, 8, 2, 1, rgb("#ffffff"))
+    c.rect(12, 8, 1, 1, rgb("#0a0a0d"))
     c.outline(INK)
     return c
 
 
 def shuriken_icons():
-    full, empty = shuriken(0), Canvas(13, 13)
+    full, empty = shuriken(0), Canvas(12, 12)
     for i, p in enumerate(full.px):
         if p[3]:
             empty.px[i] = rgb("#2c3348") if p != INK else INK

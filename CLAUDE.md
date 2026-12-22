@@ -19,6 +19,14 @@ estética retro de 8/16 bits. Se desarrolla y se juega en una Mac con Apple Sili
 - **Ambientación:** moderna, año 2026. Primer nivel: el Ninja entra a una fábrica a matar a los malos;
   todo el mapa es fabril.
 - **Arte y sonido:** los genera Claude por completo (sprites, tiles, fondos, efectos). Emiliano no dibuja.
+- **Look del Ninja:** traje de ninja clásico, todo negro y uniforme. Trapo en la cabeza y máscara que tapa
+  la boca, con una franja de cara a la vista. Sin visor, sin bufanda ni capa roja.
+- **Katana:** los cortes van siempre de arriba hacia abajo (uno recto y uno diagonal). Nunca de abajo hacia
+  arriba. La excepción es agachado, donde el corte es lateral.
+- **Agacharse:** con abajo. Agachado puede tirar shurikens y usar la katana.
+- **Cajas:** se rompen con katana o shuriken.
+- **Baldes tóxicos:** al recibir katana, shuriken u otra explosión, explotan y largan líquido verde que daña
+  tanto al Ninja como a los enemigos.
 - **Shurikens:** máximo 5, se recargan solos con el tiempo. A futuro, power-ups que aceleren la recarga
   o suban el máximo.
 - **Habilidades:** doble salto desde el inicio. Dash y trepar paredes se desbloquean más adelante.
@@ -50,6 +58,7 @@ Solo se usa el cupo incluido en la suscripción de Claude. Nunca gastar tokens d
 
 - `src/player.rs`: el Ninja. Las constantes de arriba definen cómo se siente el movimiento.
 - `src/guard.rs`: el enemigo. `src/level.rs`: lectura del nivel y colisiones.
+- `src/objects.rs`: cajas, baldes tóxicos y líquido.
 - `src/game.rs`: reglas y estados. `src/view.rs`: dibujo y cámara. `src/hud.rs`, `src/audio.rs`,
   `src/controls.rs`: interfaz, sonido y entrada.
 - `src/bot.rs`, `src/dev.rs`, `src/tests.rs`: bot, capturas y pruebas.
@@ -64,6 +73,6 @@ Solo se usa el cupo incluido en la suscripción de Claude. Nunca gastar tokens d
   En la MacBook de Emiliano la ventana es de 2704x1698: lienzo de 452x284 a 6x, Ninja al 19% del alto.
 - **Física propia**, sin motor de física, para controlar la sensación del salto.
 - **Teclado siempre soportado**, además del control.
-- Bevy lee el control con `gilrs`. Hay reportes en macOS de eje Y invertido y botones cruzados (issues
-  193, 165 y 204 de gilrs). **Falta probarlo con el control real.** Plan B: el framework GameController
-  de Apple, con el crate `objc2-game-controller`.
+- El control de Emiliano es un Xbox Series X|S (045e:0b13) por Bluetooth. Probado con `gilrs`: stick, A, X, B
+  y gatillo derecho andan bien. Start y View todavía sin probar.
+- El fondo interior está aclarado a propósito (`haze` en `tools/world.py`) para que se recorte el traje negro.

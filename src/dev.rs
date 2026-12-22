@@ -52,6 +52,15 @@ fn drive(
         }
         *controls = bot::play(&player, guards.iter(), &level);
     }
+    // Cada tanto se agacha un momento, para ver esa postura con sus dos ataques.
+    let beat = time.elapsed_secs() % 3.0;
+    if beat < 0.9 {
+        controls.down = true;
+        controls.x = 0.0;
+        controls.jump = false;
+        controls.throw |= (0.1..0.15).contains(&beat);
+        controls.attack |= (0.45..0.5).contains(&beat);
+    }
     // Una pausa de muestra, para ver también ese cartel.
     let t = time.elapsed_secs();
     let want = (4.4..5.4).contains(&t);

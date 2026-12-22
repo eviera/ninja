@@ -75,7 +75,7 @@ fn setup(mut commands: Commands, art: Res<Art>) {
     for i in 0..5 {
         commands.spawn((
             art.icons.sprite(0),
-            corner(MARGIN + 19.0 + i as f32 * 15.0, MARGIN + 19.0, Vec2::splat(13.0), 0.0),
+            corner(MARGIN + 19.0 + i as f32 * 15.0, MARGIN + 19.0, Vec2::splat(12.0), 0.0),
             Star(i),
         ));
     }

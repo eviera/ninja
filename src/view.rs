@@ -11,6 +11,7 @@ use crate::{
     game::{Fx, Phase, Shuriken, Transient},
     guard::{self, Guard},
     level::{Cell, Level, Prop, TILE},
+    objects::{self, Barrel, Crate, Explosion, Goo},
     player::{self, Player},
 };
 
@@ -23,6 +24,7 @@ pub mod z {
     pub const SKYLINE: f32 = 1.0;
     pub const WALL: f32 = 2.0;
     pub const PROPS: f32 = 4.0;
+    pub const BARRELS: f32 = 5.0;
     pub const TOXIC: f32 = 9.0;
     pub const TILES: f32 = 10.0;
     pub const GUARDS: f32 = 20.0;
@@ -48,6 +50,10 @@ pub struct Art {
     tiles: Sheet,
     fan: Sheet,
     shuriken: Sheet,
+    goo: Sheet,
+    explosion: Sheet,
+    barrel: Handle<Image>,
+    crate_box: Handle<Image>,
     pub icons: Sheet,
     pub font: Sheet,
     pub hud_frame: Handle<Image>,
@@ -124,13 +130,14 @@ impl Plugin for ViewPlugin {
             .init_resource::<Follow>()
             .add_systems(PreStartup, load)
             .add_systems(Startup, (setup_cameras, build_level))
-            .add_systems(Update, (fit_canvas, dress_actors))
+            .add_systems(Update, (fit_canvas, dress_actors, dress_objects))
             .add_systems(
                 PostUpdate,
                 (
                     draw_player,
                     draw_guards,
                     draw_shurikens,
+                    draw_objects,
                     follow_player,
                     parallax,
                     effects,
@@ -163,8 +170,12 @@ fn load(mut commands: Commands, assets: Res<AssetServer>, mut layouts: ResMut<As
         guard: sheet("guard", FRAME_W, FRAME_H, clips::COLS, clips::guard::ROWS),
         tiles: sheet("tiles", 16, 16, 16, 5),
         fan: sheet("fan", 48, 48, 4, 1),
-        shuriken: sheet("shuriken", 13, 13, 4, 1),
-        icons: sheet("hud_shuriken", 13, 13, 2, 1),
+        shuriken: sheet("shuriken", 12, 12, 4, 1),
+        goo: sheet("goo", 16, 8, 4, 1),
+        explosion: sheet("explosion", 80, 80, 6, 1),
+        barrel: assets.load("sprites/barrel.png"),
+        crate_box: assets.load("sprites/crate.png"),
+        icons: sheet("hud_shuriken", 12, 12, 2, 1),
         font: sheet("font", 7, 12, 16, 4),
         hud_frame: assets.load("sprites/hud_frame.png"),
     });
@@ -236,7 +247,8 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
             let cell = level.cell(x, y);
             let same = |dx: i32, dy: i32| level.cell(x + dx, y + dy) == cell;
             let index = match cell {
-                Cell::Empty => continue,
+                // Las cajas son objetos aparte, porque se rompen.
+                Cell::Empty | Cell::Crate => continue,
                 Cell::Metal => {
                     // Los bordes del mapa no llevan canto, así parece que sigue.
                     let open = |dx: i32, dy: i32| {
@@ -250,11 +262,6 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
                 Cell::Catwalk => 64 + !same(-1, 0) as usize + 2 * !same(1, 0) as usize,
                 Cell::Toxic if same(0, 1) => 72,
                 Cell::Toxic => 68,
-                Cell::Crate => {
-                    // Las cajas son de 2x2: la parte se deduce contando vecinas.
-                    let run = |dx: i32, dy: i32| (1..).take_while(|n| level.cell(x + dx * n, y + dy * n) == Cell::Crate).count();
-                    73 + 2 * (run(0, 1) % 2) + run(-1, 0) % 2
-                }
             };
             let depth = if cell == Cell::Toxic { z::TOXIC } else { z::TILES };
             let mut tile = commands.spawn((art.tiles.sprite(index), Transform::from_translation(at.extend(depth))));
@@ -286,9 +293,6 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
 
     for &(prop, feet) in &level.props {
         match prop {
-            Prop::Barrel => {
-                commands.spawn((image("barrel"), Transform::from_xyz(feet.x, feet.y + 13.0, z::PROPS)));
-            }
             Prop::Fan => {
                 commands.spawn((
                     art.fan.sprite(0),
@@ -318,7 +322,8 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
                     1 => &["SALTAR: A / ESPACIO"],
                     2 => &["OTRA VEZ EN EL AIRE:", "DOBLE SALTO"],
                     3 => &["KATANA: X / J"],
-                    _ => &["SHURIKEN: B / K"],
+                    4 => &["SHURIKEN: B / K"],
+                    _ => &["AGACHARSE: ABAJO"],
                 };
                 for (i, line) in lines.iter().enumerate() {
                     for (offset, glyph) in glyphs(&art, line) {
@@ -375,6 +380,71 @@ fn dress_actors(
     }
 }
 
+fn dress_objects(
+    mut commands: Commands,
+    art: Res<Art>,
+    crates: Query<Entity, Added<Crate>>,
+    barrels: Query<(Entity, &Barrel), Added<Barrel>>,
+    goo: Query<Entity, Added<Goo>>,
+    blasts: Query<(Entity, &Explosion), Added<Explosion>>,
+) {
+    for e in &crates {
+        commands
+            .entity(e)
+            .insert((Sprite::from_image(art.crate_box.clone()), Transform::default()));
+    }
+    for (e, barrel) in &barrels {
+        let at = (barrel.pos + Vec2::Y * 13.0).extend(z::BARRELS);
+        commands
+            .entity(e)
+            .insert((Sprite::from_image(art.barrel.clone()), Transform::from_translation(at)));
+    }
+    for e in &goo {
+        commands.entity(e).insert((art.goo.sprite(0), Transform::default()));
+    }
+    for (e, blast) in &blasts {
+        let at = snap(blast.pos, Vec2::splat(80.0)).extend(z::SPARKS + 1.0);
+        commands
+            .entity(e)
+            .insert((art.explosion.sprite(0), Transform::from_translation(at)));
+    }
+}
+
+fn draw_objects(
+    time: Res<Time<Fixed>>,
+    mut crates: Query<(&Crate, &mut Transform), (Without<Goo>, Without<Barrel>)>,
+    mut barrels: Query<(&Barrel, &mut Sprite, &mut Transform), Without<Goo>>,
+    mut goo: Query<(&Goo, &mut Sprite, &mut Transform), Without<Barrel>>,
+    mut blasts: Query<(&Explosion, &mut Sprite), (Without<Goo>, Without<Barrel>)>,
+) {
+    let alpha = time.overstep_fraction();
+    for (c, mut transform) in &mut crates {
+        transform.translation = (c.prev.lerp(c.pos, alpha) + Vec2::Y * 16.0).round().extend(z::TILES);
+    }
+    for (b, mut sprite, mut transform) in &mut barrels {
+        // Encendido, titila y tiembla para avisar que va a explotar.
+        let on = b.fuse.is_some_and(|t| (t * 30.0) as i32 % 2 == 0);
+        sprite.color = if on { Color::srgb(3.0, 6.0, 3.0) } else { Color::WHITE };
+        transform.translation.x = b.pos.x.round() + if on { 1.0 } else { 0.0 };
+    }
+    for (g, mut sprite, mut transform) in &mut goo {
+        let at = g.prev.lerp(g.pos, alpha);
+        transform.translation = (at.round() + Vec2::Y * 4.0).extend(z::SPARKS - 1.0);
+        let drying = g.age > objects::PUDDLE_LIFE * 0.75;
+        set_frame(
+            &mut sprite,
+            if g.landed {
+                2 + drying as usize
+            } else {
+                (g.age * 10.0) as usize % 2
+            },
+        );
+    }
+    for (blast, mut sprite) in &mut blasts {
+        set_frame(&mut sprite, blast.frame());
+    }
+}
+
 /// Centro del cuadro de un personaje a partir de sus pies.
 fn frame_center(feet: Vec2) -> Vec2 {
     feet.round() + Vec2::Y * (clips::GROUND as f32 - FRAME_H as f32 / 2.0)
@@ -399,13 +469,14 @@ fn draw_player(
     set_frame(&mut sprite, p.frame());
     sprite.flip_x = p.facing < 0.0;
     let blink = p.invulnerable > 0.0 && !p.is_dead() && (p.invulnerable * 16.0) as i32 % 2 == 0;
-    sprite.color = Color::WHITE.with_alpha(if blink { 0.35 } else { 1.0 });
+    sprite.color = Color::WHITE.with_alpha(if blink { 0.6 } else { 1.0 });
 
     *since += real.delta_secs();
     if p.flip > 0.0 && *since > 0.035 {
         *since = 0.0;
         let mut copy = sprite.clone();
-        copy.color = Color::srgba(0.3, 0.9, 1.6, 0.5);
+        // El traje es negro: hay que multiplicar mucho para que se note el rastro.
+        copy.color = Color::srgba(2.0, 6.0, 9.0, 0.5);
         commands.spawn((
             copy,
             Transform::from_translation(transform.translation.with_z(z::TRAIL)),
@@ -428,7 +499,7 @@ fn draw_guards(time: Res<Time<Fixed>>, mut guards: Query<(&Guard, &mut Sprite, &
 fn draw_shurikens(time: Res<Time<Fixed>>, mut stars: Query<(&Shuriken, &mut Sprite, &mut Transform)>) {
     for (s, mut sprite, mut transform) in &mut stars {
         let at = s.prev.lerp(s.pos, time.overstep_fraction());
-        transform.translation = snap(at, Vec2::splat(13.0)).extend(z::SPARKS);
+        transform.translation = snap(at, Vec2::splat(12.0)).extend(z::SPARKS);
         set_frame(&mut sprite, (s.age * 40.0) as usize % 4);
     }
 }
@@ -596,6 +667,33 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
                 );
             }
             Fx::Clink(at, dir) => burst(at, 7, Vec2::new(-90.0 * dir, 30.0), 70.0, 0.25, 260.0, 1.0, &SPARK),
+            Fx::CrateBroken(at) => {
+                follow.shake = follow.shake.max(2.0);
+                burst(
+                    at,
+                    20,
+                    up(70.0),
+                    130.0,
+                    0.55,
+                    520.0,
+                    4.0,
+                    &[(163, 119, 74), (107, 74, 43), (201, 153, 95), (74, 49, 27)],
+                );
+            }
+            Fx::BarrelHit(at) => burst(at, 8, up(40.0), 90.0, 0.3, 300.0, 2.0, &SPARK),
+            Fx::Explosion(at) => {
+                follow.shake = 6.0;
+                burst(
+                    at,
+                    14,
+                    up(90.0),
+                    190.0,
+                    0.6,
+                    480.0,
+                    3.0,
+                    &[(216, 150, 42), (143, 93, 24), (246, 198, 90)],
+                );
+            }
             _ => {}
         }
     }

@@ -56,7 +56,8 @@ pub fn read(keys: Res<ButtonInput<KeyCode>>, pads: Query<&Gamepad>, mut controls
             // Un poco de margen: a tres cuartos del recorrido ya corre a fondo.
             x = (stick.x / 0.75).clamp(-1.0, 1.0);
         }
-        down |= stick.y < -0.6;
+        // Tiene que apuntar claramente hacia abajo, para no agacharse al correr en diagonal.
+        down |= stick.y < -0.5 && -stick.y > stick.x.abs();
     }
     controls.x = x;
     controls.down = down;

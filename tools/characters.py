@@ -18,13 +18,16 @@ def ramp(*colors):
     return [rgb(c) for c in colors]
 
 
+BLACK = ramp("#08090d", "#14161c", "#22252e", "#454b5a")
+
 NINJA = dict(
-    suit=ramp("#12152a", "#232a4a", "#38436e", "#6379b4"),
-    far=ramp("#0d0f1e", "#161a30", "#222945", "#2f3960"),
-    pad=ramp("#2a2d38", "#474c5c", "#6d7488", "#a8b2c8"),
-    boot=ramp("#1a1c26", "#30333f", "#4d5262", "#7c8398"),
-    sole=rgb("#dfe6f2"),
-    cloth=ramp("#6e0f22", "#b0182f", "#e62e40", "#ff6a5e"),
+    # Todo el traje usa la misma tela negra; el brazo y la pierna de atrás, apenas más oscuros.
+    suit=BLACK,
+    far=ramp("#06070a", "#0e1015", "#181a21", "#2b2f39"),
+    pad=BLACK,
+    boot=BLACK,
+    sole=rgb("#454b5a"),
+    cloth=ramp("#0c0d12", "#1b1d25", "#2e323d", "#565d6e"),
     widths=dict(thigh=(4.3, 3.3), shin=(3.2, 2.3), upper=(3.0, 2.5), fore=(2.4, 2.0), chest=6.2, waist=4.4),
     kind="ninja",
 )
@@ -55,7 +58,7 @@ class Figure:
         self.pose = dict(
             lean=0, head=0, rot=0, hip=None, lift=0, dx=0,
             near_arm=(10, 20), far_arm=(-10, 20), near_leg=(6, 8), far_leg=(-8, 8),
-            sword=None, scarf=(-70, 0.35, 0), item=None, slash=None, blink=False,
+            sword=None, item=None, slash=None, sweep=None,
         )
         self.pose.update(pose)
         self.solve()
@@ -137,17 +140,6 @@ class Figure:
                     self.c.set(x, y, c)
 
     # --- Partes -------------------------------------------------------------
-    def scarf(self):
-        base, amp, phase = self.pose["scarf"]
-        for k, (n, off) in enumerate(((6, 0.0), (5, 1.4))):
-            q = (self.neck[0] - 2.5, self.neck[1] + 1)
-            for i in range(n):
-                a = base + (10 if k else -4) + math.degrees(amp) * math.sin(phase + off - i * 0.95) * (0.5 + i * 0.22)
-                d = direction(a)
-                nxt = (q[0] + d[0] * 4.6, q[1] + d[1] * 4.6)
-                self.limb(q, nxt, 2.5 - i * 0.18, 2.3 - i * 0.18, self.pal["cloth"] if k == 0 else [self.pal["cloth"][0]] * 2 + self.pal["cloth"][1:3], sep=False)
-                q = nxt
-
     def leg(self, side):
         p, w = self.pal, self.pal["widths"]
         tones = p["suit"] if side == "near" else p["far"]
@@ -157,7 +149,7 @@ class Figure:
         self.limb(knee, ankle, *w["shin"], tones, sep=False)
         mid = ((knee[0] + ankle[0]) / 2, (knee[1] + ankle[1]) / 2)
         self.limb(mid, ankle, w["shin"][1] + 0.5, w["shin"][1] + 0.3, boot, sep=False)
-        if side == "near":
+        if side == "near" and p["kind"] == "guard":
             self.limb(knee, (knee[0] + 0.4, knee[1] + 1.5), 2.2, 1.7, p["pad"], sep=False)
         # El pie acompaña a la canilla, pero en el piso queda apoyado.
         foot = shin_a + 90 if self.pose["hip"] is not None else 90 + max(-45, min(10, shin_a * 0.8))
@@ -177,9 +169,7 @@ class Figure:
         waist = (self.hip[0] + up[0] * 1.5, self.hip[1] - up[1] * 1.5)
         self.limb(waist, chest, w["waist"], w["chest"], p["suit"])
         if p["kind"] == "ninja":
-            a = (chest[0] + 1.5, chest[1] - 1)
-            self.limb(a, (a[0] - up[0] * 4, a[1] + up[1] * 4), 3.4, 2.8, p["pad"], sep=False)
-            self.limb((waist[0] - 3.4, waist[1] + 0.5), (waist[0] + 3.4, waist[1] + 0.5), 1.4, 1.4, p["cloth"], sep=False)
+            self.limb((waist[0] - 3.2, waist[1] + 0.5), (waist[0] + 3.2, waist[1] + 0.5), 1.3, 1.3, p["cloth"], sep=False)
         else:
             self.limb((waist[0], waist[1] - 2), chest, w["waist"] + 0.4, w["chest"] + 0.3, p["pad"], sep=False)
             for k in (2.5, 6.5):  # Bandas reflectivas del chaleco.
@@ -195,30 +185,28 @@ class Figure:
         self.limb(elbow, hand, *w["fore"], tones, sep=False)
         mid = ((elbow[0] + hand[0]) / 2, (elbow[1] + hand[1]) / 2)
         self.limb(mid, hand, w["fore"][1] + 0.4, w["fore"][1] + 0.4, p["pad"] if side == "near" else p["far"], sep=False)
-        if p["kind"] == "ninja" and side == "near":
-            self.limb(self.shoulder, (self.shoulder[0], self.shoulder[1] + 0.8), 2.6, 2.4, p["pad"], sep=False)
 
     def head(self):
         p = self.pal
-        blink = self.pose["blink"]
         if p["kind"] == "ninja":
-            glow, core = rgb("#23c8e8"), rgb("#c9fbff")
+            skin, shade = rgb("#eab58c"), rgb("#b67a57")
 
             def fn(u, v, x, y):
-                e = (u / 6.4) ** 2 + (v / 6.6) ** 2
-                if e > 1:
+                if (u / 6.4) ** 2 + (v / 6.6) ** 2 > 1:
                     return None
-                if u > 0.2 and -1.9 < v < 0.9:
-                    return p["suit"][0] if blink else core if -1.1 < v < 0.1 and u > 1.2 else glow
-                if u > -1.2 and -2.9 < v < 1.9:
-                    return p["suit"][0]
+                # Franja de cara entre el trapo de la cabeza y la máscara, con el ojo.
+                if u > -0.8 and -2.2 < v < 1.2:
+                    if 2.4 < u < 4.6 and v < 0.3:
+                        return rgb("#0a0a0d") if v < -1.1 or u > 3.5 else rgb("#ffffff")
+                    return shade if v < -1.2 or u < 0.3 else skin
                 lit = (-0.45 * x - 0.85 * y) / 6.5
                 return p["suit"][3 if lit > 0.68 else 2 if lit > 0.15 else 1 if lit > -0.6 else 0]
 
             self.local(self.head_at, 13, 13, self.tilt, fn)
-            # Bufanda alrededor del cuello.
-            n = self.neck
-            self.limb((n[0] - 3, n[1] + 0.8), (n[0] + 3.2, n[1] + 1.2), 2.5, 2.4, p["cloth"], sep=False)
+            # Nudo del trapo, atrás de la cabeza.
+            back = direction(self.tilt - 90)
+            k = (self.head_at[0] + back[0] * 6.4, self.head_at[1] - back[1] * 6.4 - 0.5)
+            self.limb(k, (k[0] - 3.2, k[1] + 2.4), 1.5, 0.9, p["cloth"], sep=False)
         else:
             lens = rgb("#ff3b2f")
 
@@ -244,7 +232,7 @@ class Figure:
         side = (up[1], up[0])
         low = (self.hip[0] - side[0] * 9, self.hip[1] - side[1] * 9 + 1)
         high = (self.shoulder[0] - side[0] * 1, self.shoulder[1] - side[1] * 1 - 5)
-        self.limb(low, high, 1.5, 1.5, ramp("#1a0d14", "#3a1424", "#5d1f38", "#8a3352"), sep=False)
+        self.limb(low, high, 1.5, 1.5, self.pal["cloth"], sep=False)
         if with_handle:
             d = (high[0] - low[0], high[1] - low[1])
             n = math.hypot(*d)
@@ -297,13 +285,31 @@ class Figure:
                         continue
                     self.c.set(x, y, rim if k > 0.72 or t < 0.18 else core if k < 0.4 and not fade else mid)
 
+    def trail(self, path, t0, t1, thick, fade):
+        """Estela que sigue una curva: `path(t)` da puntos relativos a los pies."""
+        pts = []
+        for i in range(81):
+            t = t0 + (t1 - t0) * i / 80
+            (x, y), (xa, ya), (xb, yb) = path(t), path(t - 0.01), path(t + 0.01)
+            dx, dy = xb - xa, yb - ya
+            n = math.hypot(dx, dy) or 1
+            pts.append((CX + x, GROUND + y, -dy / n, dx / n, i / 80))
+        for y in range(FRAME_H):
+            for x in range(FRAME_W):
+                q = min(pts, key=lambda p: (p[0] - x - 0.5) ** 2 + (p[1] - y - 0.5) ** 2)
+                ox, oy = x + 0.5 - q[0], y + 0.5 - q[1]
+                d = ox * q[2] + oy * q[3]  # Hacia adentro de la curva.
+                width = thick * math.sin(math.pi * (0.04 + 0.82 * q[4]))
+                if math.hypot(ox, oy) > width + 0.8 or not 0 <= d <= width or (fade and (x + y) % 2):
+                    continue
+                k = d / width
+                self.c.set(x, y, rgb("#2fb4e0") if k > 0.72 or q[4] < 0.14 else rgb("#ffffff") if k < 0.4 and not fade else rgb("#a5f3ff"))
+
     # --- Composición --------------------------------------------------------
     def draw(self):
         p = self.pose
         armed = p["sword"] is not None
         ninja = self.pal["kind"] == "ninja"
-        if ninja:
-            self.scarf()
         self.arm("far")
         self.leg("far")
         if ninja:
@@ -323,7 +329,14 @@ class Figure:
         self.c.outline(OUTLINE)
         if p["slash"]:
             self.crescent(*p["slash"])
+        if p["sweep"]:
+            self.trail(*p["sweep"])
         return self.c
+
+
+def curve(p0, p1, p2):
+    """Curva de Bézier de tres puntos."""
+    return lambda t: tuple((1 - t) ** 2 * a + 2 * t * (1 - t) * b + t * t * c for a, b, c in zip(p0, p1, p2))
 
 
 # --- Animaciones ------------------------------------------------------------
@@ -345,19 +358,17 @@ def ninja_anims():
     tau = 2 * math.pi
     idle = [
         dict(lean=6 + math.sin(tau * i / 6), near_leg=(24, 32), far_leg=(-16, 14), near_arm=(4 + 3 * math.sin(tau * i / 6), 52),
-             far_arm=(18, 62), scarf=(-62, 0.28, tau * i / 6), blink=False)
+             far_arm=(18, 62))
         for i in range(6)
     ]
     # Correr "a lo ninja": torso adelante y brazos hacia atrás.
     run = run_cycle(8, 50, 12, 82, 14, lambda t: dict(
-        lean=27, head=-10, hip=-22.5 - 1.8 * math.cos(2 * t), near_arm=(-78 + 6 * math.sin(t), -8), far_arm=(-62 - 6 * math.sin(t), -10),
-        scarf=(-92, 0.32, t)))
+        lean=27, head=-10, hip=-22.5 - 1.8 * math.cos(2 * t), near_arm=(-78 + 6 * math.sin(t), -8), far_arm=(-62 - 6 * math.sin(t), -10)))
     air = dict(hip=-28)
-    jump = [dict(air, lean=10, near_leg=(68, 92), far_leg=(-14, 28), near_arm=(-40, -14), far_arm=(62, 40), scarf=(-30, 0.25, i * 1.6)) for i in range(2)]
-    fall = [dict(air, lean=4, near_leg=(38, 62), far_leg=(-22, 40), near_arm=(-112 + i * 8, -20), far_arm=(98 - i * 8, 24), scarf=(-152, 0.3, i * 1.9)) for i in range(2)]
-    flip = [dict(hip=-24, rot=i * 60 + 20, lean=38, head=26, near_leg=(112, 122), far_leg=(98, 118), near_arm=(48, 48), far_arm=(58, 40),
-                 scarf=(-100, 0.5, i * 1.0)) for i in range(6)]
-    land = [dict(lean=26, near_leg=(58, 92), far_leg=(-6, 74), near_arm=(-48, -10), far_arm=(48, 26), scarf=(-120, 0.25, 1))]
+    jump = [dict(air, lean=10, near_leg=(68, 92), far_leg=(-14, 28), near_arm=(-40, -14), far_arm=(62, 40)) for i in range(2)]
+    fall = [dict(air, lean=4, near_leg=(38, 62), far_leg=(-22, 40), near_arm=(-112 + i * 8, -20), far_arm=(98 - i * 8, 24)) for i in range(2)]
+    flip = [dict(hip=-24, rot=i * 60 + 20, lean=38, head=26, near_leg=(112, 122), far_leg=(98, 118), near_arm=(48, 48), far_arm=(58, 40)) for i in range(6)]
+    land = [dict(lean=26, near_leg=(58, 92), far_leg=(-6, 74), near_arm=(-48, -10), far_arm=(48, 26))]
 
     def slashes(legs, body):
         down = [  # Corte descendente.
@@ -367,34 +378,54 @@ def ninja_anims():
             dict(lean=18, near_arm=(42, -4), sword=28, far_arm=(-42, 10), slash=(118, 14, 49, 10, True)),
             dict(lean=12, near_arm=(30, 8), sword=30, far_arm=(-24, 20)),
         ]
-        up = [  # Corte ascendente.
-            dict(lean=20, near_arm=(-24, -20), sword=-40, far_arm=(20, 40)),
-            dict(lean=14, near_arm=(62, 10), sword=80, far_arm=(-20, 20), slash=(-14, 104, 50, 18, False)),
-            dict(lean=4, near_arm=(122, 10), sword=142, far_arm=(-36, 10), slash=(12, 164, 50, 19, False)),
-            dict(lean=0, near_arm=(140, 12), sword=164, far_arm=(-36, 10), slash=(80, 176, 49, 10, True)),
-            dict(lean=4, near_arm=(100, 30), sword=150, far_arm=(-20, 20)),
+        # Corte diagonal: de arriba adelante hacia abajo atrás.
+        path = curve((44, -62), (62, -6), (-24, -3))
+        cross = [
+            dict(lean=-4, near_arm=(140, 24), sword=196, far_arm=(-30, 20)),
+            dict(lean=12, near_arm=(104, 8), sword=96, far_arm=(-10, 30), sweep=(path, 0.0, 0.55, 15, False)),
+            dict(lean=24, near_arm=(34, 0), sword=10, far_arm=(20, 40), sweep=(path, 0.12, 0.95, 14, False)),
+            dict(lean=26, near_arm=(4, -6), sword=-34, far_arm=(30, 40), sweep=(path, 0.5, 1.0, 9, True)),
+            dict(lean=18, near_arm=(-8, 0), sword=-40, far_arm=(20, 40)),
         ]
         out = []
-        for seq in (down, up):
-            out.append([dict(body, **legs, **f, scarf=(-84, 0.4, i * 1.3)) for i, f in enumerate(seq)])
+        for seq in (down, cross):
+            out.append([dict(body, **legs, **f) for f in seq])
         return out
 
     slash1, slash2 = slashes(dict(near_leg=(44, 46), far_leg=(-34, 12)), {})
     air1, air2 = slashes(dict(near_leg=(62, 96), far_leg=(-8, 62)), dict(hip=-28))
     throw = [
-        dict(lean=-4, near_arm=(-140, -40), far_arm=(60, 20), near_leg=(28, 30), far_leg=(-24, 14), item="shuriken", scarf=(-70, 0.3, 0)),
-        dict(lean=18, near_arm=(88, 4), far_arm=(-50, 0), near_leg=(40, 40), far_leg=(-32, 12), scarf=(-88, 0.4, 1)),
-        dict(lean=14, near_arm=(66, 0), far_arm=(-40, 10), near_leg=(36, 36), far_leg=(-28, 12), scarf=(-88, 0.4, 2)),
+        dict(lean=-4, near_arm=(-140, -40), far_arm=(60, 20), near_leg=(28, 30), far_leg=(-24, 14), item="shuriken"),
+        dict(lean=18, near_arm=(88, 4), far_arm=(-50, 0), near_leg=(40, 40), far_leg=(-32, 12)),
+        dict(lean=14, near_arm=(66, 0), far_arm=(-40, 10), near_leg=(36, 36), far_leg=(-28, 12)),
     ]
-    hurt = [dict(hip=-25, lean=-24, head=-12, near_arm=(70, 40), far_arm=(96, 20), near_leg=(44, 30), far_leg=(20, 50), scarf=(70, 0.4, 0))]
+    low = dict(near_leg=(84, 104), far_leg=(8, 104))
+    breath = lambda i: dict(low, lean=24 + 2 * i, head=-10)
+    crouch = [dict(breath(i), near_arm=(20, 60), far_arm=(40, 50)) for i in (0, 1)]
+    # Agachado, la katana barre a lo ancho a la altura de las piernas.
+    path = lambda t: (4 + 48 * math.sin(math.pi * t), -20 - 13 * math.cos(math.pi * t))
+    crouch_slash = [
+        dict(low, lean=14, near_arm=(-60, -30), sword=-104, far_arm=(50, 30)),
+        dict(low, lean=30, head=-12, near_arm=(70, 14), sword=94, far_arm=(-30, 10), sweep=(path, 0.0, 0.6, 9, False)),
+        dict(low, lean=34, head=-14, near_arm=(62, 16), sword=84, far_arm=(-40, 10), sweep=(path, 0.12, 1.0, 9, False)),
+        dict(low, lean=32, head=-12, near_arm=(48, 10), sword=70, far_arm=(-40, 10), sweep=(path, 0.55, 1.0, 6, True)),
+        dict(low, lean=28, head=-10, near_arm=(40, 20), sword=66, far_arm=(-10, 30)),
+    ]
+    crouch_throw = [
+        dict(low, lean=12, near_arm=(-120, -30), far_arm=(60, 20), item="shuriken"),
+        dict(low, lean=32, head=-12, near_arm=(76, 6), far_arm=(-40, 0)),
+        dict(low, lean=30, head=-12, near_arm=(60, 6), far_arm=(-30, 10)),
+    ]
+    hurt = [dict(hip=-25, lean=-24, head=-12, near_arm=(70, 40), far_arm=(96, 20), near_leg=(44, 30), far_leg=(20, 50))]
     death = [
         hurt[0],
-        dict(lean=34, head=26, near_leg=(52, 110), far_leg=(10, 98), near_arm=(20, 20), far_arm=(40, 20), scarf=(-40, 0.2, 0)),
-        dict(lean=62, head=34, near_leg=(40, 126), far_leg=(18, 108), near_arm=(28, 30), far_arm=(40, 30), scarf=(-50, 0.2, 1)),
-        dict(hip=-5, lean=84, head=0, near_leg=(-86, 4), far_leg=(-80, 10), near_arm=(74, 20), far_arm=(60, 20), scarf=(-80, 0.1, 1)),
+        dict(lean=34, head=26, near_leg=(52, 110), far_leg=(10, 98), near_arm=(20, 20), far_arm=(40, 20)),
+        dict(lean=62, head=34, near_leg=(40, 126), far_leg=(18, 108), near_arm=(28, 30), far_arm=(40, 30)),
+        dict(hip=-5, lean=84, head=0, near_leg=(-86, 4), far_leg=(-80, 10), near_arm=(74, 20), far_arm=(60, 20)),
     ]
     return dict(idle=idle, run=run, jump=jump, fall=fall, flip=flip, land=land, slash1=slash1, slash2=slash2,
-                air_slash1=air1, air_slash2=air2, throw=throw, hurt=hurt, death=death)
+                air_slash1=air1, air_slash2=air2, throw=throw, crouch=crouch, crouch_slash=crouch_slash,
+                crouch_throw=crouch_throw, hurt=hurt, death=death)
 
 
 def guard_anims():
