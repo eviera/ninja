@@ -1,0 +1,667 @@
+//! Dibujo: todo se pinta en un lienzo de baja resolución que después se agranda por un factor entero.
+
+use bevy::{
+    camera::{RenderTarget, visibility::RenderLayers},
+    prelude::*,
+    render::render_resource::TextureFormat,
+};
+
+use crate::{
+    clips::{self, FRAME_H, FRAME_W},
+    game::{Fx, Phase, Shuriken, Transient},
+    guard::{self, Guard},
+    level::{Cell, Level, Prop, TILE},
+    player::{self, Player},
+};
+
+/// Alto de referencia del lienzo: el Ninja mide 54 px, o sea 1/5.
+const CANVAS_HEIGHT: f32 = 270.0;
+const SCREEN_LAYER: RenderLayers = RenderLayers::layer(1);
+
+pub mod z {
+    pub const SKY: f32 = 0.0;
+    pub const SKYLINE: f32 = 1.0;
+    pub const WALL: f32 = 2.0;
+    pub const PROPS: f32 = 4.0;
+    pub const TOXIC: f32 = 9.0;
+    pub const TILES: f32 = 10.0;
+    pub const GUARDS: f32 = 20.0;
+    pub const TRAIL: f32 = 29.0;
+    pub const PLAYER: f32 = 30.0;
+    pub const LIGHT: f32 = 32.0;
+    pub const SPARKS: f32 = 35.0;
+    pub const HUD: f32 = 60.0;
+}
+
+/// Lienzo actual: tamaño en píxeles de arte y factor de escala a la pantalla.
+#[derive(Resource)]
+pub struct Screen {
+    pub size: Vec2,
+    pub image: Handle<Image>,
+    window: UVec2,
+}
+
+#[derive(Resource)]
+pub struct Art {
+    ninja: Sheet,
+    guard: Sheet,
+    tiles: Sheet,
+    fan: Sheet,
+    shuriken: Sheet,
+    pub icons: Sheet,
+    pub font: Sheet,
+    pub hud_frame: Handle<Image>,
+}
+
+#[derive(Clone)]
+pub struct Sheet {
+    image: Handle<Image>,
+    layout: Handle<TextureAtlasLayout>,
+}
+
+impl Sheet {
+    pub fn sprite(&self, index: usize) -> Sprite {
+        Sprite::from_atlas_image(
+            self.image.clone(),
+            TextureAtlas {
+                layout: self.layout.clone(),
+                index,
+            },
+        )
+    }
+}
+
+#[derive(Component)]
+struct GameCamera;
+#[derive(Component)]
+struct CanvasSprite;
+
+/// Capa de fondo: qué fracción del movimiento de la cámara acompaña, y qué copia horizontal es.
+#[derive(Component)]
+struct Parallax {
+    factor: f32,
+    copy: f32,
+}
+
+#[derive(Component)]
+struct FrameLoop {
+    first: usize,
+    len: usize,
+    fps: f32,
+}
+
+/// Seguimiento de cámara: adelanto horizontal, altura y temblor.
+#[derive(Resource, Default)]
+pub struct Follow {
+    look: f32,
+    y: f32,
+    shake: f32,
+    ready: bool,
+}
+
+#[derive(Component)]
+struct Particle {
+    vel: Vec2,
+    gravity: f32,
+    age: f32,
+    life: f32,
+    pos: Vec2,
+}
+
+/// Copia fantasma del Ninja durante la voltereta.
+#[derive(Component)]
+struct Ghost(f32);
+
+/// Signo de alerta sobre un guardia.
+#[derive(Component)]
+struct AlertMark(f32);
+
+pub struct ViewPlugin;
+
+impl Plugin for ViewPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(ClearColor(Color::BLACK))
+            .init_resource::<Follow>()
+            .add_systems(PreStartup, load)
+            .add_systems(Startup, (setup_cameras, build_level))
+            .add_systems(Update, (fit_canvas, dress_actors))
+            .add_systems(
+                PostUpdate,
+                (
+                    draw_player,
+                    draw_guards,
+                    draw_shurikens,
+                    follow_player,
+                    parallax,
+                    effects,
+                    particles,
+                    loops,
+                    marks,
+                )
+                    .chain()
+                    .in_set(Drawing)
+                    .before(TransformSystems::Propagate),
+            );
+    }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Drawing;
+
+/// Alinea un sprite a la grilla de píxeles según su tamaño, sea par o impar.
+pub fn snap(center: Vec2, size: Vec2) -> Vec2 {
+    (center - size / 2.0).round() + size / 2.0
+}
+
+fn load(mut commands: Commands, assets: Res<AssetServer>, mut layouts: ResMut<Assets<TextureAtlasLayout>>) {
+    let mut sheet = |name: &str, w: u32, h: u32, cols: u32, rows: u32| Sheet {
+        image: assets.load(format!("sprites/{name}.png")),
+        layout: layouts.add(TextureAtlasLayout::from_grid(UVec2::new(w, h), cols, rows, None, None)),
+    };
+    commands.insert_resource(Art {
+        ninja: sheet("ninja", FRAME_W, FRAME_H, clips::COLS, clips::ninja::ROWS),
+        guard: sheet("guard", FRAME_W, FRAME_H, clips::COLS, clips::guard::ROWS),
+        tiles: sheet("tiles", 16, 16, 16, 5),
+        fan: sheet("fan", 48, 48, 4, 1),
+        shuriken: sheet("shuriken", 13, 13, 4, 1),
+        icons: sheet("hud_shuriken", 13, 13, 2, 1),
+        font: sheet("font", 7, 12, 16, 4),
+        hud_frame: assets.load("sprites/hud_frame.png"),
+    });
+}
+
+fn canvas_image(size: Vec2) -> Image {
+    Image::new_target_texture(size.x as u32, size.y as u32, TextureFormat::Bgra8UnormSrgb, None)
+}
+
+fn setup_cameras(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let size = Vec2::new(480.0, CANVAS_HEIGHT);
+    let image = images.add(canvas_image(size));
+    commands.spawn((
+        Camera2d,
+        Camera { order: -1, ..default() },
+        RenderTarget::Image(image.clone().into()),
+        Msaa::Off,
+        GameCamera,
+    ));
+    commands.spawn((Sprite::from_image(image.clone()), CanvasSprite, SCREEN_LAYER));
+    commands.spawn((Camera2d, Msaa::Off, SCREEN_LAYER));
+    commands.insert_resource(Screen {
+        size,
+        image,
+        window: UVec2::ZERO,
+    });
+}
+
+/// Elige el factor entero que deja el lienzo más cerca de 270 px de alto y cubre toda la pantalla.
+pub fn canvas_for(window: UVec2) -> (Vec2, f32) {
+    let scale = (window.y as f32 / CANVAS_HEIGHT).round().max(1.0);
+    let even = |v: u32| (v as f32 / scale / 2.0).ceil() * 2.0;
+    (Vec2::new(even(window.x), even(window.y)), scale)
+}
+
+fn fit_canvas(
+    window: Single<&Window>,
+    mut screen: ResMut<Screen>,
+    mut images: ResMut<Assets<Image>>,
+    mut target: Single<&mut RenderTarget, With<GameCamera>>,
+    mut canvas: Single<(&mut Sprite, &mut Transform), With<CanvasSprite>>,
+) {
+    let now = window.physical_size();
+    if now == screen.window || now.x == 0 || now.y == 0 {
+        return;
+    }
+    let (size, scale) = canvas_for(now);
+    info!("Pantalla {}x{}: lienzo {}x{} a {}x", now.x, now.y, size.x, size.y, scale);
+    let image = images.add(canvas_image(size));
+    **target = RenderTarget::Image(image.clone().into());
+    canvas.0.image = image.clone();
+    canvas.1.scale = Vec3::new(scale, scale, 1.0);
+    *screen = Screen { size, image, window: now };
+}
+
+// --- Escenario ----------------------------------------------------------------
+
+fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServer>, art: Res<Art>) {
+    let image = |name: &str| Sprite::from_image(assets.load(format!("sprites/{name}.png")));
+    for (name, factor, depth) in [("sky", 0.06, z::SKY), ("skyline", 0.3, z::SKYLINE)] {
+        for copy in [-1.0, 0.0, 1.0] {
+            commands.spawn((image(name), Transform::from_xyz(0.0, 0.0, depth), Parallax { factor, copy }));
+        }
+    }
+
+    for y in 0..level.height {
+        for x in 0..level.width {
+            let at = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * TILE;
+            let cell = level.cell(x, y);
+            let same = |dx: i32, dy: i32| level.cell(x + dx, y + dy) == cell;
+            let index = match cell {
+                Cell::Empty => continue,
+                Cell::Metal => {
+                    // Los bordes del mapa no llevan canto, así parece que sigue.
+                    let open = |dx: i32, dy: i32| {
+                        let (nx, ny) = (x + dx, y + dy);
+                        (nx >= 0 && nx < level.width && ny >= 0 && ny < level.height) && !matches!(level.cell(nx, ny), Cell::Metal)
+                    };
+                    let mask = open(0, 1) as usize | (open(1, 0) as usize) << 1 | (open(0, -1) as usize) << 2 | (open(-1, 0) as usize) << 3;
+                    let hash = (x * 7 + y * 13 + (x * y) % 5) as usize % 9;
+                    [0, 3, 3, 1, 3, 0, 3, 2, 3][hash] * 16 + mask
+                }
+                Cell::Catwalk => 64 + !same(-1, 0) as usize + 2 * !same(1, 0) as usize,
+                Cell::Toxic if same(0, 1) => 72,
+                Cell::Toxic => 68,
+                Cell::Crate => {
+                    // Las cajas son de 2x2: la parte se deduce contando vecinas.
+                    let run = |dx: i32, dy: i32| (1..).take_while(|n| level.cell(x + dx * n, y + dy * n) == Cell::Crate).count();
+                    73 + 2 * (run(0, 1) % 2) + run(-1, 0) % 2
+                }
+            };
+            let depth = if cell == Cell::Toxic { z::TOXIC } else { z::TILES };
+            let mut tile = commands.spawn((art.tiles.sprite(index), Transform::from_translation(at.extend(depth))));
+            if index == 68 {
+                tile.insert(FrameLoop {
+                    first: 68,
+                    len: 4,
+                    fps: 5.0,
+                });
+            }
+        }
+    }
+
+    // Pared del fondo, desde la fachada hasta el final.
+    let (x0, size) = (level.interior as f32 * TILE + TILE, level.size());
+    for row in 0..(size.y / 128.0).ceil() as i32 {
+        for col in 0..((size.x - x0) / 128.0).ceil() as i32 {
+            let window = row == 2 && col % 3 != 1 || row == 1 && col % 4 == 2;
+            let at = Vec2::new(x0 + 64.0 + col as f32 * 128.0, 96.0 + row as f32 * 128.0);
+            commands.spawn((
+                image(if window { "wall_window" } else { "wall" }),
+                Transform::from_translation(at.extend(z::WALL)),
+            ));
+            if col % 2 == 1 {
+                commands.spawn((image("column"), Transform::from_xyz(at.x - 64.0, at.y, z::WALL + 0.5)));
+            }
+        }
+    }
+
+    for &(prop, feet) in &level.props {
+        match prop {
+            Prop::Barrel => {
+                commands.spawn((image("barrel"), Transform::from_xyz(feet.x, feet.y + 13.0, z::PROPS)));
+            }
+            Prop::Fan => {
+                commands.spawn((
+                    art.fan.sprite(0),
+                    Transform::from_xyz(feet.x, feet.y, z::WALL + 0.7),
+                    FrameLoop {
+                        first: 0,
+                        len: 4,
+                        fps: 14.0,
+                    },
+                ));
+            }
+            Prop::Lamp => {
+                let top = feet.y + TILE;
+                commands.spawn((image("lamp"), Transform::from_xyz(feet.x, top - 56.0, z::LIGHT)));
+                let ceiling = (0..40)
+                    .map(|i| top + i as f32 * TILE)
+                    .find(|y| level.solid_at(Vec2::new(feet.x, y + 1.0)));
+                if let Some(ceiling) = ceiling.filter(|c| *c > top) {
+                    commands.spawn((
+                        Sprite::from_color(Color::srgb_u8(7, 8, 15), Vec2::new(2.0, ceiling - top)),
+                        Transform::from_xyz(feet.x, (ceiling + top) / 2.0, z::PROPS),
+                    ));
+                }
+            }
+            Prop::Sign(n) => {
+                let lines: &[&str] = match n {
+                    1 => &["SALTAR: A / ESPACIO"],
+                    2 => &["OTRA VEZ EN EL AIRE:", "DOBLE SALTO"],
+                    3 => &["KATANA: X / J"],
+                    _ => &["SHURIKEN: B / K"],
+                };
+                for (i, line) in lines.iter().enumerate() {
+                    for (offset, glyph) in glyphs(&art, line) {
+                        let at = feet + Vec2::new(offset, -(i as f32) * 13.0);
+                        commands.spawn((glyph, Transform::from_translation(snap(at, GLYPH).extend(z::PROPS + 1.0))));
+                    }
+                }
+            }
+        }
+    }
+    commands.spawn((image("exit"), Transform::from_xyz(level.exit.x, level.exit.y + 40.0, z::PROPS)));
+}
+
+pub const GLYPH: Vec2 = Vec2::new(7.0, 12.0);
+const ADVANCE: f32 = 6.0;
+
+/// Letras de un texto centrado, cada una con su desplazamiento horizontal.
+pub fn glyphs(art: &Art, text: &str) -> Vec<(f32, Sprite)> {
+    let n = text.chars().count() as f32;
+    text.chars()
+        .enumerate()
+        .filter(|(_, ch)| *ch != ' ')
+        .map(|(i, ch)| {
+            let index = clips::FONT_CHARS
+                .chars()
+                .position(|c| c == ch)
+                .unwrap_or_else(|| panic!("falta la letra {ch:?}"));
+            ((i as f32 - (n - 1.0) / 2.0) * ADVANCE, art.font.sprite(index))
+        })
+        .collect()
+}
+
+// --- Actores ------------------------------------------------------------------
+
+fn dress_actors(
+    mut commands: Commands,
+    art: Res<Art>,
+    players: Query<Entity, Added<Player>>,
+    guards: Query<Entity, Added<Guard>>,
+    stars: Query<(Entity, &Shuriken), Added<Shuriken>>,
+    mut follow: ResMut<Follow>,
+) {
+    for e in &players {
+        commands.entity(e).insert((art.ninja.sprite(0), Transform::default()));
+        follow.ready = false;
+    }
+    for e in &guards {
+        commands.entity(e).insert((art.guard.sprite(0), Transform::default()));
+    }
+    for (e, star) in &stars {
+        commands
+            .entity(e)
+            .insert((art.shuriken.sprite(0), Transform::from_translation(star.pos.extend(z::SPARKS))));
+    }
+}
+
+/// Centro del cuadro de un personaje a partir de sus pies.
+fn frame_center(feet: Vec2) -> Vec2 {
+    feet.round() + Vec2::Y * (clips::GROUND as f32 - FRAME_H as f32 / 2.0)
+}
+
+fn set_frame(sprite: &mut Sprite, index: usize) {
+    if let Some(atlas) = &mut sprite.texture_atlas {
+        atlas.index = index;
+    }
+}
+
+fn draw_player(
+    time: Res<Time<Fixed>>,
+    real: Res<Time>,
+    player: Single<(&Player, &mut Sprite, &mut Transform)>,
+    mut commands: Commands,
+    mut since: Local<f32>,
+) {
+    let (p, mut sprite, mut transform) = player.into_inner();
+    let feet = p.prev.lerp(p.pos, time.overstep_fraction());
+    transform.translation = frame_center(feet).extend(z::PLAYER);
+    set_frame(&mut sprite, p.frame());
+    sprite.flip_x = p.facing < 0.0;
+    let blink = p.invulnerable > 0.0 && !p.is_dead() && (p.invulnerable * 16.0) as i32 % 2 == 0;
+    sprite.color = Color::WHITE.with_alpha(if blink { 0.35 } else { 1.0 });
+
+    *since += real.delta_secs();
+    if p.flip > 0.0 && *since > 0.035 {
+        *since = 0.0;
+        let mut copy = sprite.clone();
+        copy.color = Color::srgba(0.3, 0.9, 1.6, 0.5);
+        commands.spawn((
+            copy,
+            Transform::from_translation(transform.translation.with_z(z::TRAIL)),
+            Ghost(0.0),
+            Transient,
+        ));
+    }
+}
+
+fn draw_guards(time: Res<Time<Fixed>>, mut guards: Query<(&Guard, &mut Sprite, &mut Transform)>) {
+    for (g, mut sprite, mut transform) in &mut guards {
+        let feet = g.prev.lerp(g.pos, time.overstep_fraction());
+        transform.translation = frame_center(feet).extend(z::GUARDS);
+        set_frame(&mut sprite, g.frame());
+        sprite.flip_x = g.facing < 0.0;
+        sprite.color = if g.flash > 0.0 { Color::srgb(6.0, 6.0, 6.0) } else { Color::WHITE };
+    }
+}
+
+fn draw_shurikens(time: Res<Time<Fixed>>, mut stars: Query<(&Shuriken, &mut Sprite, &mut Transform)>) {
+    for (s, mut sprite, mut transform) in &mut stars {
+        let at = s.prev.lerp(s.pos, time.overstep_fraction());
+        transform.translation = snap(at, Vec2::splat(13.0)).extend(z::SPARKS);
+        set_frame(&mut sprite, (s.age * 40.0) as usize % 4);
+    }
+}
+
+// --- Cámara -------------------------------------------------------------------
+
+fn follow_player(
+    time: Res<Time>,
+    fixed: Res<Time<Fixed>>,
+    level: Res<Level>,
+    screen: Res<Screen>,
+    player: Single<&Player>,
+    mut follow: ResMut<Follow>,
+    mut camera: Single<&mut Transform, With<GameCamera>>,
+) {
+    let dt = time.delta_secs();
+    let feet = player.prev.lerp(player.pos, fixed.overstep_fraction());
+    // Se adelanta hacia donde mira, para ver lo que viene.
+    let want = 40.0 * player.facing;
+    let step = 130.0 * dt;
+    follow.look += (want - follow.look).clamp(-step, step);
+    // En vertical no sigue cada salto: solo se acomoda al pisar o si el Ninja se va de la zona cómoda.
+    let base = feet.y + 58.0;
+    if !follow.ready {
+        (follow.y, follow.look, follow.ready) = (base, want, true);
+    }
+    if player.grounded {
+        follow.y += (base - follow.y) * (1.0 - (-7.0 * dt).exp());
+    }
+    follow.y = follow.y.clamp(base - 64.0, base + 40.0);
+
+    let half = screen.size / 2.0;
+    let limit = level.size() - half;
+    let x = (feet.x.round() + follow.look).clamp(half.x, limit.x.max(half.x));
+    let y = follow.y.clamp(half.y, limit.y.max(half.y));
+    follow.shake = (follow.shake - 22.0 * dt).max(0.0);
+    let t = time.elapsed_secs();
+    let shake = Vec2::new((t * 91.0).sin(), (t * 113.0).cos()) * follow.shake;
+    let at = (Vec2::new(x, y) + shake).round();
+    camera.translation = at.extend(camera.translation.z);
+}
+
+fn parallax(
+    level: Res<Level>,
+    screen: Res<Screen>,
+    camera: Single<&Transform, (With<GameCamera>, Without<Parallax>)>,
+    mut layers: Query<(&Parallax, &mut Transform)>,
+) {
+    const SIZE: Vec2 = Vec2::new(512.0, 320.0);
+    let cam = camera.translation.truncate();
+    let slack = ((SIZE.y - screen.size.y) / 2.0).max(0.0);
+    for (layer, mut transform) in &mut layers {
+        let x = -(cam.x * layer.factor).rem_euclid(SIZE.x) + SIZE.x / 2.0 + layer.copy * SIZE.x;
+        let y = ((level.size().y * 0.35 - cam.y) * layer.factor * 0.5).clamp(-slack, slack);
+        transform.translation = (cam + Vec2::new(x, y)).round().extend(transform.translation.z);
+    }
+}
+
+fn loops(time: Res<Time>, phase: Res<Phase>, mut sprites: Query<(&FrameLoop, &mut Sprite)>) {
+    if *phase == Phase::Paused {
+        return;
+    }
+    for (anim, mut sprite) in &mut sprites {
+        set_frame(&mut sprite, anim.first + (time.elapsed_secs() * anim.fps) as usize % anim.len);
+    }
+}
+
+// --- Efectos ------------------------------------------------------------------
+
+/// Generador pseudoaleatorio mínimo: alcanza para esparcir partículas.
+struct Dice(u32);
+
+impl Dice {
+    fn roll(&mut self, lo: f32, hi: f32) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        lo + (hi - lo) * (self.0 % 10_000) as f32 / 10_000.0
+    }
+}
+
+fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut<Follow>, mut seed: Local<u32>) {
+    *seed = seed.wrapping_add(0x9E37_79B9) | 1;
+    let mut dice = Dice(*seed);
+    let mut burst = |at: Vec2, n: usize, dir: Vec2, spread: f32, life: f32, gravity: f32, size: f32, colors: &[(u8, u8, u8)]| {
+        for i in 0..n {
+            let (r, g, b) = colors[i % colors.len()];
+            let vel = dir + Vec2::new(dice.roll(-spread, spread), dice.roll(-spread, spread));
+            commands.spawn((
+                Sprite::from_color(Color::srgb_u8(r, g, b), Vec2::splat(size)),
+                Transform::from_translation(at.extend(z::SPARKS)),
+                Particle {
+                    vel,
+                    gravity,
+                    age: 0.0,
+                    life: life * dice.roll(0.6, 1.2),
+                    pos: at,
+                },
+                Transient,
+            ));
+        }
+    };
+    const DUST: [(u8, u8, u8); 3] = [(150, 160, 185), (110, 120, 145), (190, 200, 220)];
+    const SPARK: [(u8, u8, u8); 3] = [(255, 255, 255), (255, 224, 138), (255, 150, 60)];
+    let up = |v: f32| Vec2::Y * v;
+    for event in fx.read() {
+        match *event {
+            Fx::Player(player::Event::Jump, at, _) => burst(at, 6, up(22.0), 34.0, 0.3, 60.0, 2.0, &DUST),
+            Fx::Player(player::Event::Land, at, _) => burst(at + up(1.0), 9, up(18.0), 58.0, 0.32, 60.0, 2.0, &DUST),
+            Fx::Player(player::Event::DoubleJump, at, _) => {
+                burst(
+                    at + up(6.0),
+                    12,
+                    up(-50.0),
+                    62.0,
+                    0.32,
+                    0.0,
+                    2.0,
+                    &[(201, 251, 255), (35, 200, 232), (255, 255, 255)],
+                );
+            }
+            Fx::Player(player::Event::Step, at, facing) => {
+                burst(at + up(1.0), 2, Vec2::new(-30.0 * facing, 16.0), 14.0, 0.22, 40.0, 2.0, &DUST)
+            }
+            Fx::Player(player::Event::Hurt | player::Event::Died, at, _) => {
+                follow.shake = 4.5;
+                burst(
+                    at + up(28.0),
+                    12,
+                    up(40.0),
+                    110.0,
+                    0.4,
+                    420.0,
+                    2.0,
+                    &[(230, 46, 64), (255, 106, 94), (255, 255, 255)],
+                );
+            }
+            Fx::Player(player::Event::Splash, at, _) => {
+                burst(
+                    at + up(8.0),
+                    26,
+                    up(150.0),
+                    90.0,
+                    0.6,
+                    520.0,
+                    3.0,
+                    &[(141, 240, 74), (76, 207, 63), (233, 255, 154)],
+                );
+            }
+            Fx::Hit(at, dir) => {
+                follow.shake = follow.shake.max(2.2);
+                burst(at, 11, Vec2::new(110.0 * dir, 40.0), 120.0, 0.28, 300.0, 2.0, &SPARK);
+            }
+            Fx::GuardDown(at, dir) => {
+                follow.shake = 4.0;
+                burst(
+                    at,
+                    22,
+                    Vec2::new(80.0 * dir, 80.0),
+                    150.0,
+                    0.5,
+                    420.0,
+                    3.0,
+                    &[(245, 201, 40), (240, 124, 30), (255, 255, 255), (76, 67, 56)],
+                );
+            }
+            Fx::Clink(at, dir) => burst(at, 7, Vec2::new(-90.0 * dir, 30.0), 70.0, 0.25, 260.0, 1.0, &SPARK),
+            _ => {}
+        }
+    }
+}
+
+fn particles(
+    time: Res<Time>,
+    phase: Res<Phase>,
+    mut commands: Commands,
+    mut query: Query<(Entity, &mut Particle, &mut Transform, &Sprite)>,
+) {
+    if *phase == Phase::Paused {
+        return;
+    }
+    let dt = time.delta_secs();
+    for (entity, mut p, mut transform, sprite) in &mut query {
+        p.age += dt;
+        if p.age >= p.life {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        p.vel.y -= p.gravity * dt;
+        let vel = p.vel;
+        p.pos += vel * dt;
+        // Se achica al final en vez de volverse transparente: más retro.
+        let size = sprite.custom_size.unwrap_or(Vec2::ONE);
+        let scale = if p.age > p.life * 0.6 && size.x > 1.0 { 1.0 / size.x } else { 1.0 };
+        transform.scale = Vec3::new(scale, scale, 1.0);
+        transform.translation = snap(p.pos, size * scale).extend(z::SPARKS);
+    }
+}
+
+/// Signo de alerta sobre los guardias y copias fantasma: aparecen y se desvanecen.
+fn marks(
+    time: Res<Time>,
+    art: Res<Art>,
+    mut fx: MessageReader<Fx>,
+    mut commands: Commands,
+    mut alerts: Query<(Entity, &mut AlertMark, &mut Transform)>,
+    mut ghosts: Query<(Entity, &mut Ghost, &mut Sprite)>,
+) {
+    let dt = time.delta_secs();
+    for event in fx.read() {
+        if let Fx::Guard(guard::Event::Alert, at) = event {
+            let (_, mut sprite) = glyphs(&art, "!").remove(0);
+            sprite.color = Color::srgb(1.0, 0.35, 0.25);
+            sprite.custom_size = Some(GLYPH * 2.0);
+            let at = snap(*at + Vec2::Y * 72.0, GLYPH * 2.0);
+            commands.spawn((sprite, Transform::from_translation(at.extend(z::SPARKS)), AlertMark(0.0), Transient));
+        }
+    }
+    for (entity, mut mark, mut transform) in &mut alerts {
+        if mark.0 == 0.0 {
+            transform.translation.y += 3.0;
+        }
+        mark.0 += dt;
+        if mark.0 > 0.55 {
+            commands.entity(entity).despawn();
+        }
+    }
+    for (entity, mut ghost, mut sprite) in &mut ghosts {
+        ghost.0 += dt;
+        if ghost.0 > 0.16 {
+            commands.entity(entity).despawn();
+        } else {
+            sprite.color.set_alpha(0.5 * (1.0 - ghost.0 / 0.16));
+        }
+    }
+}

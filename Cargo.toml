@@ -1,0 +1,27 @@
+[package]
+name = "ninja"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["2d", "bevy_audio", "wav", "png"] }
+
+[features]
+# Enlace dinámico: compila mucho más rápido durante el desarrollo.
+dev = ["bevy/dynamic_linking"]
+
+# Nuestro código con optimización liviana; las dependencias, al máximo.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Los sistemas de Bevy piden muchos parámetros y tipos largos por diseño.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
