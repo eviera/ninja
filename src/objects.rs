@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use crate::{
     game::{Fx, Hitstop, Transient, strike},
     guard::Guard,
-    level::{Level, TILE},
+    level::{Cell, Level, TILE},
     player::Player,
 };
 
@@ -23,7 +23,7 @@ const GOO_BURN_PAUSE: f32 = 0.7;
 const GOO_AIR_LIFE: f32 = 3.0;
 pub const PUDDLE_LIFE: f32 = 2.6;
 const GRAVITY: f32 = 900.0;
-const EXPLOSION_TIME: f32 = 0.36;
+const EXPLOSION_TIME: f32 = 0.62;
 
 fn overlap(a: Rect, b: Rect) -> bool {
     !a.intersect(b).is_empty()
@@ -158,7 +158,7 @@ pub struct Explosion {
 
 impl Explosion {
     pub fn frame(&self) -> usize {
-        ((self.age / EXPLOSION_TIME * 6.0) as usize).min(5)
+        ((self.age / EXPLOSION_TIME * 8.0) as usize).min(7)
     }
 }
 
@@ -207,7 +207,7 @@ pub fn step_barrels(
             hurt_player(&mut player, BLAST_DAMAGE_PLAYER, at.x, &mut fx);
         }
         for mut guard in &mut guards {
-            if !guard.is_dead() && reached(guard.hitbox()) {
+            if !guard.is_dead() && !guard.kind.toxic_proof() && reached(guard.hitbox()) {
                 let push = if guard.pos.x < at.x { -1.0 } else { 1.0 };
                 guard.burn = GOO_BURN_PAUSE;
                 strike(&mut guard, BLAST_DAMAGE_GUARD, push, at, &mut fx);
@@ -231,7 +231,7 @@ fn hurt_player(player: &mut Player, damage: f32, from_x: f32, fx: &mut MessageWr
 
 // --- Líquido ------------------------------------------------------------------
 
-/// Gota en el aire o charco en el piso. Quema a cualquiera que la toque.
+/// Gota en el aire o charco en el piso. Quema a quien la toque sin traje protector.
 #[derive(Component)]
 pub struct Goo {
     pub pos: Vec2,
@@ -275,7 +275,8 @@ impl Goo {
         {
             (self.landed, self.age) = (true, 0.0);
         }
-        self.age < GOO_AIR_LIFE
+        // Si cae en el desecho tóxico, se mezcla y desaparece.
+        self.age < GOO_AIR_LIFE && level.cell_at(self.pos) != Cell::Toxic
     }
 }
 
@@ -298,7 +299,7 @@ pub fn step_goo(
             hurt_player(&mut player, GOO_DAMAGE_PLAYER, goo.pos.x, &mut fx);
         }
         for mut guard in &mut guards {
-            if !guard.is_dead() && guard.burn == 0.0 && overlap(guard.hitbox(), area) {
+            if !guard.is_dead() && !guard.kind.toxic_proof() && guard.burn == 0.0 && overlap(guard.hitbox(), area) {
                 guard.burn = GOO_BURN_PAUSE;
                 let push = if guard.pos.x < goo.pos.x { -1.0 } else { 1.0 };
                 strike(&mut guard, GOO_DAMAGE_GUARD, push, goo.pos, &mut fx);

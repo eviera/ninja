@@ -8,8 +8,9 @@ use bevy::{
 
 use crate::{
     clips::{self, FRAME_H, FRAME_W},
-    game::{Fx, Phase, Shuriken, Transient},
-    guard::{self, Guard},
+    controls::Controls,
+    game::{Bullet, Fx, Phase, Shuriken, Transient},
+    guard::{Guard, Kind},
     level::{Cell, Level, Prop, TILE},
     objects::{self, Barrel, Crate, Explosion, Goo},
     player::{self, Player},
@@ -17,14 +18,21 @@ use crate::{
 
 /// Alto de referencia del lienzo: el Ninja mide 54 px, o sea 1/5.
 const CANVAS_HEIGHT: f32 = 270.0;
+/// Cuánto se corre la cámara con el stick derecho. Hacia abajo es donde más hace falta.
+const PEEK_X: f32 = 130.0;
+const PEEK_UP: f32 = 76.0;
+const PEEK_DOWN: f32 = 130.0;
 const SCREEN_LAYER: RenderLayers = RenderLayers::layer(1);
 
 pub mod z {
     pub const SKY: f32 = 0.0;
     pub const SKYLINE: f32 = 1.0;
+    pub const RAIN: f32 = 1.5;
     pub const WALL: f32 = 2.0;
     pub const PROPS: f32 = 4.0;
     pub const BARRELS: f32 = 5.0;
+    /// Detrás de los personajes, para que la niebla no los tape.
+    pub const FOG: f32 = 8.0;
     pub const TOXIC: f32 = 9.0;
     pub const TILES: f32 = 10.0;
     pub const GUARDS: f32 = 20.0;
@@ -32,6 +40,7 @@ pub mod z {
     pub const PLAYER: f32 = 30.0;
     pub const LIGHT: f32 = 32.0;
     pub const SPARKS: f32 = 35.0;
+    pub const VIGNETTE: f32 = 50.0;
     pub const HUD: f32 = 60.0;
 }
 
@@ -47,11 +56,13 @@ pub struct Screen {
 pub struct Art {
     ninja: Sheet,
     guard: Sheet,
+    hazmat: Sheet,
     tiles: Sheet,
     fan: Sheet,
     shuriken: Sheet,
     goo: Sheet,
     explosion: Sheet,
+    bullet: Handle<Image>,
     barrel: Handle<Image>,
     crate_box: Handle<Image>,
     pub icons: Sheet,
@@ -101,6 +112,8 @@ struct FrameLoop {
 pub struct Follow {
     look: f32,
     y: f32,
+    /// Paneo con el stick derecho, suavizado.
+    peek: Vec2,
     shake: f32,
     ready: bool,
 }
@@ -118,9 +131,18 @@ struct Particle {
 #[derive(Component)]
 struct Ghost(f32);
 
-/// Signo de alerta sobre un guardia.
 #[derive(Component)]
-struct AlertMark(f32);
+struct Rain {
+    copy: f32,
+    row: f32,
+}
+#[derive(Component)]
+struct Fog(f32);
+#[derive(Component)]
+struct Vignette;
+/// Lámpara con mal contacto; el valor desfasa cada una.
+#[derive(Component)]
+struct Flicker(f32);
 
 pub struct ViewPlugin;
 
@@ -130,7 +152,7 @@ impl Plugin for ViewPlugin {
             .init_resource::<Follow>()
             .add_systems(PreStartup, load)
             .add_systems(Startup, (setup_cameras, build_level))
-            .add_systems(Update, (fit_canvas, dress_actors, dress_objects))
+            .add_systems(Update, (fit_canvas, dress_actors, dress_objects, flicker))
             .add_systems(
                 PostUpdate,
                 (
@@ -140,10 +162,11 @@ impl Plugin for ViewPlugin {
                     draw_objects,
                     follow_player,
                     parallax,
+                    weather,
                     effects,
                     particles,
                     loops,
-                    marks,
+                    ghosts,
                 )
                     .chain()
                     .in_set(Drawing)
@@ -168,11 +191,13 @@ fn load(mut commands: Commands, assets: Res<AssetServer>, mut layouts: ResMut<As
     commands.insert_resource(Art {
         ninja: sheet("ninja", FRAME_W, FRAME_H, clips::COLS, clips::ninja::ROWS),
         guard: sheet("guard", FRAME_W, FRAME_H, clips::COLS, clips::guard::ROWS),
-        tiles: sheet("tiles", 16, 16, 16, 5),
-        fan: sheet("fan", 48, 48, 4, 1),
+        hazmat: sheet("hazmat", FRAME_W, FRAME_H, clips::COLS, clips::hazmat::ROWS),
+        tiles: sheet("tiles", 16, 16, 16, 17),
+        fan: sheet("fan", 64, 64, 4, 1),
         shuriken: sheet("shuriken", 12, 12, 4, 1),
         goo: sheet("goo", 16, 8, 4, 1),
-        explosion: sheet("explosion", 80, 80, 6, 1),
+        explosion: sheet("explosion", 112, 112, 8, 1),
+        bullet: assets.load("sprites/bullet.png"),
         barrel: assets.load("sprites/barrel.png"),
         crate_box: assets.load("sprites/crate.png"),
         icons: sheet("hud_shuriken", 12, 12, 2, 1),
@@ -233,6 +258,10 @@ fn fit_canvas(
 
 // --- Escenario ----------------------------------------------------------------
 
+/// Posición de los tiles especiales en la hoja, después de las 16 variantes de bloque.
+const CATWALK: usize = 256;
+const TOXIC: usize = 260;
+
 fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServer>, art: Res<Art>) {
     let image = |name: &str| Sprite::from_image(assets.load(format!("sprites/{name}.png")));
     for (name, factor, depth) in [("sky", 0.06, z::SKY), ("skyline", 0.3, z::SKYLINE)] {
@@ -256,20 +285,21 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
                         (nx >= 0 && nx < level.width && ny >= 0 && ny < level.height) && !matches!(level.cell(nx, ny), Cell::Metal)
                     };
                     let mask = open(0, 1) as usize | (open(1, 0) as usize) << 1 | (open(0, -1) as usize) << 2 | (open(-1, 0) as usize) << 3;
-                    let hash = (x * 7 + y * 13 + (x * y) % 5) as usize % 9;
-                    [0, 3, 3, 1, 3, 0, 3, 2, 3][hash] * 16 + mask
+                    // La textura es de 4x4 tiles; las filas del mundo van al revés que las de la imagen.
+                    let variant = (3 - y.rem_euclid(4)) * 4 + x.rem_euclid(4);
+                    variant as usize * 16 + mask
                 }
-                Cell::Catwalk => 64 + !same(-1, 0) as usize + 2 * !same(1, 0) as usize,
-                Cell::Toxic if same(0, 1) => 72,
-                Cell::Toxic => 68,
+                Cell::Catwalk => CATWALK + !same(-1, 0) as usize + 2 * !same(1, 0) as usize,
+                Cell::Toxic if same(0, 1) => TOXIC + 4,
+                Cell::Toxic => TOXIC,
             };
             let depth = if cell == Cell::Toxic { z::TOXIC } else { z::TILES };
             let mut tile = commands.spawn((art.tiles.sprite(index), Transform::from_translation(at.extend(depth))));
-            if index == 68 {
+            if index == TOXIC {
                 tile.insert(FrameLoop {
-                    first: 68,
+                    first: TOXIC,
                     len: 4,
-                    fps: 5.0,
+                    fps: 3.5,
                 });
             }
         }
@@ -279,12 +309,14 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
     let (x0, size) = (level.interior as f32 * TILE + TILE, level.size());
     for row in 0..(size.y / 128.0).ceil() as i32 {
         for col in 0..((size.x - x0) / 128.0).ceil() as i32 {
-            let window = row == 2 && col % 3 != 1 || row == 1 && col % 4 == 2;
+            let kind = match (row, (col * 5 + row * 3) % 7) {
+                (1 | 2, 0 | 3 | 5) => "wall_window",
+                (_, 1 | 4) => "wall_pipes",
+                (_, 2) => "wall_panel",
+                _ => "wall_plain",
+            };
             let at = Vec2::new(x0 + 64.0 + col as f32 * 128.0, 96.0 + row as f32 * 128.0);
-            commands.spawn((
-                image(if window { "wall_window" } else { "wall" }),
-                Transform::from_translation(at.extend(z::WALL)),
-            ));
+            commands.spawn((image(kind), Transform::from_translation(at.extend(z::WALL))));
             if col % 2 == 1 {
                 commands.spawn((image("column"), Transform::from_xyz(at.x - 64.0, at.y, z::WALL + 0.5)));
             }
@@ -300,13 +332,13 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
                     FrameLoop {
                         first: 0,
                         len: 4,
-                        fps: 14.0,
+                        fps: 9.0,
                     },
                 ));
             }
             Prop::Lamp => {
                 let top = feet.y + TILE;
-                commands.spawn((image("lamp"), Transform::from_xyz(feet.x, top - 56.0, z::LIGHT)));
+                commands.spawn((image("lamp"), Transform::from_xyz(feet.x, top - 72.0, z::LIGHT), Flicker(feet.x)));
                 let ceiling = (0..40)
                     .map(|i| top + i as f32 * TILE)
                     .find(|y| level.solid_at(Vec2::new(feet.x, y + 1.0)));
@@ -323,10 +355,14 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
                     2 => &["OTRA VEZ EN EL AIRE:", "DOBLE SALTO"],
                     3 => &["KATANA: X / J"],
                     4 => &["SHURIKEN: B / K"],
-                    _ => &["AGACHARSE: ABAJO"],
+                    5 => &["AGACHARSE: ABAJO"],
+                    6 => &["CORTE HACIA ARRIBA:", "ARRIBA + KATANA"],
+                    7 => &["BAJAR DE LA PASARELA:", "ABAJO + SALTAR"],
+                    _ => &["MIRAR ALREDEDOR:", "STICK DERECHO / SHIFT"],
                 };
                 for (i, line) in lines.iter().enumerate() {
-                    for (offset, glyph) in glyphs(&art, line) {
+                    for (offset, mut glyph) in glyphs(&art, line) {
+                        glyph.color = Color::srgba(0.62, 0.66, 0.62, 0.8);
                         let at = feet + Vec2::new(offset, -(i as f32) * 13.0);
                         commands.spawn((glyph, Transform::from_translation(snap(at, GLYPH).extend(z::PROPS + 1.0))));
                     }
@@ -334,6 +370,13 @@ fn build_level(mut commands: Commands, level: Res<Level>, assets: Res<AssetServe
             }
         }
     }
+    for copy in [-1.0, 0.0, 1.0] {
+        for row in [0.0, 1.0] {
+            commands.spawn((image("rain"), Transform::from_xyz(0.0, 0.0, z::RAIN), Rain { copy, row }));
+        }
+        commands.spawn((image("fog"), Transform::from_xyz(0.0, 0.0, z::FOG), Fog(copy)));
+    }
+    commands.spawn((image("vignette"), Transform::from_xyz(0.0, 0.0, z::VIGNETTE), Vignette));
     commands.spawn((image("exit"), Transform::from_xyz(level.exit.x, level.exit.y + 40.0, z::PROPS)));
 }
 
@@ -362,7 +405,8 @@ fn dress_actors(
     mut commands: Commands,
     art: Res<Art>,
     players: Query<Entity, Added<Player>>,
-    guards: Query<Entity, Added<Guard>>,
+    guards: Query<(Entity, &Guard), Added<Guard>>,
+    bullets: Query<(Entity, &Bullet), Added<Bullet>>,
     stars: Query<(Entity, &Shuriken), Added<Shuriken>>,
     mut follow: ResMut<Follow>,
 ) {
@@ -370,8 +414,16 @@ fn dress_actors(
         commands.entity(e).insert((art.ninja.sprite(0), Transform::default()));
         follow.ready = false;
     }
-    for e in &guards {
-        commands.entity(e).insert((art.guard.sprite(0), Transform::default()));
+    for (e, guard) in &guards {
+        let sheet = if guard.kind == Kind::Guard { &art.guard } else { &art.hazmat };
+        commands.entity(e).insert((sheet.sprite(0), Transform::default()));
+    }
+    for (e, bullet) in &bullets {
+        let mut sprite = Sprite::from_image(art.bullet.clone());
+        sprite.flip_x = bullet.dir < 0.0;
+        commands
+            .entity(e)
+            .insert((sprite, Transform::from_translation(bullet.pos.extend(z::SPARKS))));
     }
     for (e, star) in &stars {
         commands
@@ -403,7 +455,7 @@ fn dress_objects(
         commands.entity(e).insert((art.goo.sprite(0), Transform::default()));
     }
     for (e, blast) in &blasts {
-        let at = snap(blast.pos, Vec2::splat(80.0)).extend(z::SPARKS + 1.0);
+        let at = snap(blast.pos, Vec2::splat(112.0)).extend(z::SPARKS + 1.0);
         commands
             .entity(e)
             .insert((art.explosion.sprite(0), Transform::from_translation(at)));
@@ -476,7 +528,7 @@ fn draw_player(
         *since = 0.0;
         let mut copy = sprite.clone();
         // El traje es negro: hay que multiplicar mucho para que se note el rastro.
-        copy.color = Color::srgba(2.0, 6.0, 9.0, 0.5);
+        copy.color = Color::srgba(3.0, 3.6, 3.8, 0.35);
         commands.spawn((
             copy,
             Transform::from_translation(transform.translation.with_z(z::TRAIL)),
@@ -492,11 +544,19 @@ fn draw_guards(time: Res<Time<Fixed>>, mut guards: Query<(&Guard, &mut Sprite, &
         transform.translation = frame_center(feet).extend(z::GUARDS);
         set_frame(&mut sprite, g.frame());
         sprite.flip_x = g.facing < 0.0;
-        sprite.color = if g.flash > 0.0 { Color::srgb(6.0, 6.0, 6.0) } else { Color::WHITE };
+        sprite.color = if g.flash > 0.0 { Color::srgb(5.0, 4.4, 4.0) } else { Color::WHITE };
     }
 }
 
-fn draw_shurikens(time: Res<Time<Fixed>>, mut stars: Query<(&Shuriken, &mut Sprite, &mut Transform)>) {
+fn draw_shurikens(
+    time: Res<Time<Fixed>>,
+    mut stars: Query<(&Shuriken, &mut Sprite, &mut Transform)>,
+    mut bullets: Query<(&Bullet, &mut Transform), Without<Shuriken>>,
+) {
+    for (b, mut transform) in &mut bullets {
+        let at = b.prev.lerp(b.pos, time.overstep_fraction());
+        transform.translation = snap(at, Vec2::new(14.0, 5.0)).extend(z::SPARKS);
+    }
     for (s, mut sprite, mut transform) in &mut stars {
         let at = s.prev.lerp(s.pos, time.overstep_fraction());
         transform.translation = snap(at, Vec2::splat(12.0)).extend(z::SPARKS);
@@ -506,12 +566,21 @@ fn draw_shurikens(time: Res<Time<Fixed>>, mut stars: Query<(&Shuriken, &mut Spri
 
 // --- Cámara -------------------------------------------------------------------
 
+/// Corre la cámara para mirar alrededor, sin que el Ninja salga nunca de la pantalla.
+pub fn peek(camera: Vec2, look: Vec2, feet: Vec2, half: Vec2) -> Vec2 {
+    let reach = Vec2::new(PEEK_X, if look.y < 0.0 { PEEK_DOWN } else { PEEK_UP });
+    let min = Vec2::new(feet.x + 24.0 - half.x, feet.y + 62.0 - half.y);
+    let max = Vec2::new(feet.x - 24.0 + half.x, feet.y - 8.0 + half.y);
+    (camera + look * reach).clamp(min, max)
+}
+
 fn follow_player(
     time: Res<Time>,
     fixed: Res<Time<Fixed>>,
     level: Res<Level>,
     screen: Res<Screen>,
     player: Single<&Player>,
+    controls: Res<Controls>,
     mut follow: ResMut<Follow>,
     mut camera: Single<&mut Transform, With<GameCamera>>,
 ) {
@@ -533,12 +602,20 @@ fn follow_player(
 
     let half = screen.size / 2.0;
     let limit = level.size() - half;
-    let x = (feet.x.round() + follow.look).clamp(half.x, limit.x.max(half.x));
-    let y = follow.y.clamp(half.y, limit.y.max(half.y));
+    let limit = limit.max(half);
+    let settled = Vec2::new(feet.x.round() + follow.look, follow.y).clamp(half, limit);
+    let ease = 1.0 - (-9.0 * dt).exp();
+    let peeked = follow.peek + (controls.look - follow.peek) * ease;
+    follow.peek = if peeked.length() < 0.002 { Vec2::ZERO } else { peeked };
+    let target = if follow.peek == Vec2::ZERO {
+        settled
+    } else {
+        peek(settled, follow.peek, feet, half).clamp(half, limit)
+    };
     follow.shake = (follow.shake - 22.0 * dt).max(0.0);
     let t = time.elapsed_secs();
     let shake = Vec2::new((t * 91.0).sin(), (t * 113.0).cos()) * follow.shake;
-    let at = (Vec2::new(x, y) + shake).round();
+    let at = (target + shake).round();
     camera.translation = at.extend(camera.translation.z);
 }
 
@@ -602,8 +679,9 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
             ));
         }
     };
-    const DUST: [(u8, u8, u8); 3] = [(150, 160, 185), (110, 120, 145), (190, 200, 220)];
-    const SPARK: [(u8, u8, u8); 3] = [(255, 255, 255), (255, 224, 138), (255, 150, 60)];
+    const DUST: [(u8, u8, u8); 3] = [(84, 92, 90), (58, 64, 63), (112, 120, 116)];
+    const SPARK: [(u8, u8, u8); 3] = [(255, 244, 214), (224, 158, 74), (150, 78, 30)];
+    const BLOOD: [(u8, u8, u8); 4] = [(112, 16, 14), (76, 10, 10), (142, 26, 20), (54, 8, 8)];
     let up = |v: f32| Vec2::Y * v;
     for event in fx.read() {
         match *event {
@@ -618,7 +696,7 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
                     0.32,
                     0.0,
                     2.0,
-                    &[(201, 251, 255), (35, 200, 232), (255, 255, 255)],
+                    &[(150, 172, 178), (92, 108, 112), (200, 212, 212)],
                 );
             }
             Fx::Player(player::Event::Step, at, facing) => {
@@ -626,16 +704,7 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
             }
             Fx::Player(player::Event::Hurt | player::Event::Died, at, _) => {
                 follow.shake = 4.5;
-                burst(
-                    at + up(28.0),
-                    12,
-                    up(40.0),
-                    110.0,
-                    0.4,
-                    420.0,
-                    2.0,
-                    &[(230, 46, 64), (255, 106, 94), (255, 255, 255)],
-                );
+                burst(at + up(28.0), 12, up(40.0), 110.0, 0.4, 420.0, 2.0, &BLOOD);
             }
             Fx::Player(player::Event::Splash, at, _) => {
                 burst(
@@ -646,27 +715,23 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
                     0.6,
                     520.0,
                     3.0,
-                    &[(141, 240, 74), (76, 207, 63), (233, 255, 154)],
+                    &[(123, 156, 52), (81, 116, 35), (180, 204, 98)],
                 );
             }
             Fx::Hit(at, dir) => {
                 follow.shake = follow.shake.max(2.2);
-                burst(at, 11, Vec2::new(110.0 * dir, 40.0), 120.0, 0.28, 300.0, 2.0, &SPARK);
+                burst(at, 12, Vec2::new(105.0 * dir, 45.0), 95.0, 0.42, 420.0, 2.0, &BLOOD);
+                burst(at, 4, Vec2::new(90.0 * dir, 30.0), 120.0, 0.18, 200.0, 1.0, &SPARK);
             }
             Fx::GuardDown(at, dir) => {
                 follow.shake = 4.0;
-                burst(
-                    at,
-                    22,
-                    Vec2::new(80.0 * dir, 80.0),
-                    150.0,
-                    0.5,
-                    420.0,
-                    3.0,
-                    &[(245, 201, 40), (240, 124, 30), (255, 255, 255), (76, 67, 56)],
-                );
+                burst(at, 22, Vec2::new(80.0 * dir, 80.0), 150.0, 0.5, 420.0, 3.0, &BLOOD);
             }
             Fx::Clink(at, dir) => burst(at, 7, Vec2::new(-90.0 * dir, 30.0), 70.0, 0.25, 260.0, 1.0, &SPARK),
+            Fx::BulletCut(at, dir) => {
+                follow.shake = follow.shake.max(1.5);
+                burst(at, 14, Vec2::new(-60.0 * dir, 30.0), 130.0, 0.26, 260.0, 1.0, &SPARK);
+            }
             Fx::CrateBroken(at) => {
                 follow.shake = follow.shake.max(2.0);
                 burst(
@@ -677,7 +742,7 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
                     0.55,
                     520.0,
                     4.0,
-                    &[(163, 119, 74), (107, 74, 43), (201, 153, 95), (74, 49, 27)],
+                    &[(83, 66, 45), (47, 36, 24), (108, 88, 62), (33, 25, 17)],
                 );
             }
             Fx::BarrelHit(at) => burst(at, 8, up(40.0), 90.0, 0.3, 300.0, 2.0, &SPARK),
@@ -691,7 +756,7 @@ fn effects(mut fx: MessageReader<Fx>, mut commands: Commands, mut follow: ResMut
                     0.6,
                     480.0,
                     3.0,
-                    &[(216, 150, 42), (143, 93, 24), (246, 198, 90)],
+                    &[(102, 82, 36), (69, 36, 21), (211, 126, 37)],
                 );
             }
             _ => {}
@@ -726,40 +791,60 @@ fn particles(
     }
 }
 
-/// Signo de alerta sobre los guardias y copias fantasma: aparecen y se desvanecen.
-fn marks(
-    time: Res<Time>,
-    art: Res<Art>,
-    mut fx: MessageReader<Fx>,
-    mut commands: Commands,
-    mut alerts: Query<(Entity, &mut AlertMark, &mut Transform)>,
-    mut ghosts: Query<(Entity, &mut Ghost, &mut Sprite)>,
-) {
-    let dt = time.delta_secs();
-    for event in fx.read() {
-        if let Fx::Guard(guard::Event::Alert, at) = event {
-            let (_, mut sprite) = glyphs(&art, "!").remove(0);
-            sprite.color = Color::srgb(1.0, 0.35, 0.25);
-            sprite.custom_size = Some(GLYPH * 2.0);
-            let at = snap(*at + Vec2::Y * 72.0, GLYPH * 2.0);
-            commands.spawn((sprite, Transform::from_translation(at.extend(z::SPARKS)), AlertMark(0.0), Transient));
-        }
-    }
-    for (entity, mut mark, mut transform) in &mut alerts {
-        if mark.0 == 0.0 {
-            transform.translation.y += 3.0;
-        }
-        mark.0 += dt;
-        if mark.0 > 0.55 {
-            commands.entity(entity).despawn();
-        }
-    }
+/// Copias fantasma de la voltereta, que se desvanecen.
+fn ghosts(time: Res<Time>, mut commands: Commands, mut ghosts: Query<(Entity, &mut Ghost, &mut Sprite)>) {
     for (entity, mut ghost, mut sprite) in &mut ghosts {
-        ghost.0 += dt;
+        ghost.0 += time.delta_secs();
         if ghost.0 > 0.16 {
             commands.entity(entity).despawn();
         } else {
-            sprite.color.set_alpha(0.5 * (1.0 - ghost.0 / 0.16));
+            sprite.color.set_alpha(0.35 * (1.0 - ghost.0 / 0.16));
         }
+    }
+}
+
+// --- Clima --------------------------------------------------------------------
+
+/// Lluvia detrás de las paredes, niebla a ras del piso y bordes oscuros. Acompañan a la cámara.
+fn weather(
+    time: Res<Time>,
+    phase: Res<Phase>,
+    screen: Res<Screen>,
+    camera: Single<&Transform, (With<GameCamera>, Without<Rain>, Without<Fog>, Without<Vignette>)>,
+    mut rain: Query<(&Rain, &mut Transform), (Without<Fog>, Without<Vignette>)>,
+    mut fog: Query<(&Fog, &mut Transform), Without<Vignette>>,
+    mut vignette: Single<(&mut Sprite, &mut Transform), With<Vignette>>,
+    mut clock: Local<f32>,
+) {
+    if *phase != Phase::Paused {
+        *clock += time.delta_secs();
+    }
+    let (w, h) = (512.0, 320.0);
+    let cam = camera.translation.truncate();
+    for (r, mut transform) in &mut rain {
+        let x = -(cam.x * 0.45 + *clock * 60.0).rem_euclid(w) + w / 2.0 + r.copy * w;
+        let y = -(cam.y * 0.45 + *clock * 430.0).rem_euclid(h) + h / 2.0 + r.row * h;
+        transform.translation = (cam + Vec2::new(x, y)).round().extend(z::RAIN);
+    }
+    for (f, mut transform) in &mut fog {
+        // Pegada a la planta baja del nivel, corriéndose despacio.
+        let x = cam.x - (cam.x * 1.15 + *clock * 9.0).rem_euclid(w) + w / 2.0 + f.0 * w;
+        transform.translation = Vec2::new(x, 8.0 * TILE + 26.0).round().extend(z::FOG);
+    }
+    vignette.0.custom_size = Some(screen.size);
+    vignette.1.translation = cam.extend(z::VIGNETTE);
+}
+
+/// La mayor parte del tiempo la luz está pareja; cada tanto falla unos instantes.
+fn flicker(time: Res<Time>, mut lamps: Query<(&Flicker, &mut Sprite)>) {
+    for (lamp, mut sprite) in &mut lamps {
+        let t = time.elapsed_secs() + lamp.0 * 0.37;
+        let failing = (t * 0.23).fract() < 0.10;
+        let level = if failing && (t * 23.0).sin() + (t * 41.0).sin() > 0.2 {
+            0.35
+        } else {
+            0.94 + 0.06 * (t * 9.0).sin()
+        };
+        sprite.color = Color::srgba(1.0, 1.0, 1.0, level);
     }
 }

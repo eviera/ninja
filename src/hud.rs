@@ -8,7 +8,7 @@ use crate::{
     view::{Art, Drawing, GLYPH, Screen, glyphs, snap, z},
 };
 
-const BAR: Vec2 = Vec2::new(100.0, 8.0);
+const BAR: Vec2 = Vec2::new(100.0, 5.0);
 const MARGIN: f32 = 8.0;
 
 /// Pegado a un punto de la pantalla: `anchor` va de -0.5 a 0.5 en cada eje.
@@ -58,30 +58,30 @@ fn corner(x: f32, y: f32, size: Vec2, depth: f32) -> Pinned {
 }
 
 fn setup(mut commands: Commands, art: Res<Art>) {
-    let frame = Vec2::new(124.0, 18.0);
+    let frame = Vec2::new(108.0, 12.0);
     commands.spawn((Sprite::from_image(art.hud_frame.clone()), corner(MARGIN, MARGIN, frame, 0.0)));
-    let bar = corner(MARGIN + 20.0, MARGIN + 5.0, BAR, 1.0);
-    commands.spawn((Sprite::from_color(Color::srgb_u8(255, 236, 200), BAR), bar, Bar::Lost));
+    let bar = corner(MARGIN + 4.0, MARGIN + 3.0, BAR, 1.0);
+    commands.spawn((Sprite::from_color(Color::srgb_u8(176, 150, 112), BAR), bar, Bar::Lost));
     commands.spawn((
-        Sprite::from_color(Color::srgb_u8(230, 46, 64), BAR),
+        Sprite::from_color(Color::srgb_u8(134, 24, 22), BAR),
         Pinned { depth: 2.0, ..bar },
         Bar::Health,
     ));
-    let shine = Vec2::new(BAR.x, 2.0);
+    let shine = Vec2::new(BAR.x, 1.0);
     commands.spawn((
-        Sprite::from_color(Color::srgba(1.0, 1.0, 1.0, 0.28), shine),
-        corner(MARGIN + 20.0, MARGIN + 5.0, shine, 3.0),
+        Sprite::from_color(Color::srgba(1.0, 0.8, 0.7, 0.16), shine),
+        corner(MARGIN + 4.0, MARGIN + 3.0, shine, 3.0),
     ));
     for i in 0..5 {
         commands.spawn((
             art.icons.sprite(0),
-            corner(MARGIN + 19.0 + i as f32 * 15.0, MARGIN + 19.0, Vec2::splat(12.0), 0.0),
+            corner(MARGIN + 1.0 + i as f32 * 14.0, MARGIN + 14.0, Vec2::splat(12.0), 0.0),
             Star(i),
         ));
     }
     commands.spawn((
-        Sprite::from_color(Color::srgb_u8(35, 200, 232), Vec2::new(11.0, 2.0)),
-        corner(0.0, MARGIN + 33.0, Vec2::new(11.0, 2.0), 1.0),
+        Sprite::from_color(Color::srgb_u8(142, 156, 159), Vec2::new(11.0, 1.0)),
+        corner(0.0, MARGIN + 27.0, Vec2::new(11.0, 1.0), 1.0),
         RechargeBar,
         Visibility::Hidden,
     ));
@@ -98,7 +98,7 @@ fn health(time: Res<Time>, player: Single<&Player>, mut bars: Query<(&Bar, &mut 
         let width = (BAR.x * if matches!(bar, Bar::Health) { hp } else { *shown }).round();
         sprite.custom_size = Some(Vec2::new(width, BAR.y));
         pinned.size.x = width;
-        pinned.offset.x = MARGIN + 20.0 + width / 2.0;
+        pinned.offset.x = MARGIN + 4.0 + width / 2.0;
     }
 }
 
@@ -119,9 +119,9 @@ fn stars(
     } else {
         Visibility::Hidden
     };
-    bar.0.custom_size = Some(Vec2::new(width, 2.0));
+    bar.0.custom_size = Some(Vec2::new(width, 1.0));
     bar.1.size.x = width;
-    bar.1.offset.x = MARGIN + 20.0 + player.shurikens as f32 * 15.0 + width / 2.0;
+    bar.1.offset.x = MARGIN + 1.0 + player.shurikens as f32 * 14.0 + width / 2.0;
 }
 
 fn banner(phase: Res<Phase>, art: Res<Art>, mut commands: Commands, old: Query<Entity, With<Banner>>, mut shown: Local<Option<u8>>) {
@@ -142,7 +142,7 @@ fn banner(phase: Res<Phase>, art: Res<Art>, mut commands: Commands, old: Query<E
     }
     let shade = Vec2::new(2000.0, 104.0);
     commands.spawn((
-        Sprite::from_color(Color::srgba(0.02, 0.02, 0.05, 0.82), shade),
+        Sprite::from_color(Color::srgba(0.012, 0.016, 0.016, 0.86), shade),
         Pinned {
             anchor: Vec2::ZERO,
             offset: Vec2::ZERO,
@@ -155,6 +155,11 @@ fn banner(phase: Res<Phase>, art: Res<Art>, mut commands: Commands, old: Query<E
     for (offset, mut sprite) in glyphs(&art, title) {
         let size = GLYPH * 2.0;
         sprite.custom_size = Some(size);
+        sprite.color = if key == 2 {
+            Color::srgb_u8(150, 28, 24)
+        } else {
+            Color::srgb_u8(200, 206, 198)
+        };
         let pinned = Pinned {
             anchor: Vec2::ZERO,
             offset: Vec2::new(offset * 2.0, 24.0),
@@ -165,7 +170,7 @@ fn banner(phase: Res<Phase>, art: Res<Art>, mut commands: Commands, old: Query<E
     }
     for (i, line) in lines.iter().enumerate() {
         for (offset, mut sprite) in glyphs(&art, line) {
-            sprite.color = Color::srgb_u8(165, 243, 255);
+            sprite.color = Color::srgb_u8(142, 156, 159);
             let pinned = Pinned {
                 anchor: Vec2::ZERO,
                 offset: Vec2::new(offset, -8.0 - 16.0 * i as f32),

@@ -2,6 +2,8 @@
 
 use bevy::math::{IVec2, Vec2};
 
+use crate::guard::Kind;
+
 pub const TILE: f32 = 16.0;
 
 /// Cuántos píxeles se corre un cuerpo para esquivar una esquina al golpear con la cabeza.
@@ -39,7 +41,7 @@ pub struct Level {
     pub interior: i32,
     pub start: Vec2,
     pub exit: Vec2,
-    pub guards: Vec<Vec2>,
+    pub guards: Vec<(Kind, Vec2)>,
     pub barrels: Vec<Vec2>,
     /// Tile de abajo a la izquierda de cada caja de 2x2.
     pub crates: Vec<IVec2>,
@@ -92,7 +94,8 @@ impl Level {
                 match ch {
                     'P' => level.start = feet,
                     'S' => level.exit = feet,
-                    'E' => level.guards.push(feet),
+                    'E' => level.guards.push((Kind::Guard, feet)),
+                    'H' => level.guards.push((Kind::BreakingBad, feet)),
                     'L' => level.props.push((Prop::Lamp, feet)),
                     'F' => level.props.push((Prop::Fan, feet)),
                     'B' => level.barrels.push(feet),

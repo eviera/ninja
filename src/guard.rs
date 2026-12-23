@@ -1,23 +1,69 @@
-//! Guardia de la fábrica: patrulla, persigue y pega con una picana, avisando antes del golpe.
+//! Enemigos de la fábrica. Comparten patrulla y persecución, y siempre avisan antes de atacar:
+//! el guardia pega de cerca con un caño; Breaking Bad, de traje amarillo, dispara de lejos.
 
 use bevy::prelude::*;
 
 use crate::{
-    clips::{Clip, guard},
+    clips::{Clip, guard, hazmat},
     level::Level,
 };
 
 pub const SIZE: Vec2 = Vec2::new(18.0, 50.0);
 pub const DAMAGE: f32 = 20.0;
-const HP: i32 = 4;
 const PATROL_SPEED: f32 = 34.0;
-const CHASE_SPEED: f32 = 88.0;
 const PATROL_RANGE: f32 = 72.0;
-const SIGHT: f32 = 165.0;
-const REACH: f32 = 38.0;
-const WINDUP: f32 = 0.38;
-const STRIKE: f32 = 0.16;
-const RECOVER: f32 = 0.5;
+/// Altura de la que sale la bala: pasa por encima del Ninja agachado y de los baldes.
+pub const MUZZLE_HEIGHT: f32 = 42.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Guard,
+    BreakingBad,
+}
+
+struct Traits {
+    hp: i32,
+    /// Hasta dónde ve, de frente.
+    sight: f32,
+    /// Distancia desde la que ataca.
+    reach: f32,
+    chase: f32,
+    windup: f32,
+    strike: f32,
+    recover: f32,
+}
+
+impl Kind {
+    /// El traje amarillo protege de los baldes: ni la explosión ni el líquido le hacen nada.
+    pub fn toxic_proof(self) -> bool {
+        self == Kind::BreakingBad
+    }
+
+    fn traits(self) -> Traits {
+        match self {
+            Kind::Guard => Traits {
+                hp: 4,
+                sight: 165.0,
+                reach: 38.0,
+                chase: 88.0,
+                windup: 0.38,
+                strike: 0.16,
+                recover: 0.5,
+            },
+            // Aguanta un 50% más que el guardia.
+            Kind::BreakingBad => Traits {
+                hp: 6,
+                sight: 215.0,
+                reach: 190.0,
+                chase: 46.0,
+                windup: 0.6,
+                strike: 0.14,
+                recover: 1.05,
+            },
+        }
+    }
+}
+
 const STAGGER: f32 = 0.28;
 const GRAVITY: f32 = 1300.0;
 
@@ -37,10 +83,14 @@ pub enum Mode {
 pub enum Event {
     Alert,
     Swing,
+    /// Levanta el arma y apunta.
+    Aim,
+    Shoot,
 }
 
 #[derive(Component, Clone, Debug)]
 pub struct Guard {
+    pub kind: Kind,
     pub pos: Vec2,
     pub prev: Vec2,
     pub vel: Vec2,
@@ -62,13 +112,14 @@ pub struct Guard {
 }
 
 impl Guard {
-    pub fn new(pos: Vec2) -> Self {
+    pub fn new(kind: Kind, pos: Vec2) -> Self {
         Self {
+            kind,
             pos,
             prev: pos,
             vel: Vec2::ZERO,
             facing: -1.0,
-            hp: HP,
+            hp: kind.traits().hp,
             mode: Mode::Patrol,
             t: 0.0,
             flash: 0.0,
@@ -93,7 +144,7 @@ impl Guard {
     }
 
     pub fn strike_hitbox(&self) -> Option<Rect> {
-        (self.mode == Mode::Strike && !self.landed).then(|| {
+        (self.kind == Kind::Guard && self.mode == Mode::Strike && !self.landed).then(|| {
             let a = self.pos + Vec2::new(0.0, 10.0);
             Rect::from_corners(a, self.pos + Vec2::new(46.0 * self.facing, 54.0))
         })
@@ -121,6 +172,7 @@ impl Guard {
 
     /// `target` son los pies del Ninja, o nada si está muerto.
     pub fn step(&mut self, target: Option<Vec2>, level: &Level, dt: f32, events: &mut Vec<Event>) {
+        let traits = self.kind.traits();
         self.t += dt;
         self.flash = (self.flash - dt).max(0.0);
         self.burn = (self.burn - dt).max(0.0);
@@ -130,7 +182,7 @@ impl Guard {
                 // De espaldas ve menos: premia acercarse por atrás.
                 let seen = target.filter(|p| {
                     let ahead = (p.x - self.pos.x) * self.facing > 0.0;
-                    self.sees(*p, level, if ahead { SIGHT } else { 46.0 })
+                    self.sees(*p, level, if ahead { traits.sight } else { 46.0 })
                 });
                 if let Some(p) = seen {
                     self.facing = if p.x < self.pos.x { -1.0 } else { 1.0 };
@@ -150,7 +202,7 @@ impl Guard {
                     }
                 }
             }
-            Mode::Chase => match target.filter(|p| self.sees(*p, level, SIGHT * 1.4)) {
+            Mode::Chase => match target.filter(|p| self.sees(*p, level, traits.sight * 1.4)) {
                 Some(p) => {
                     let dx = p.x - self.pos.x;
                     if dx.abs() > 4.0 {
@@ -158,10 +210,13 @@ impl Guard {
                     }
                     // La demora inicial deja ver el "¡!" antes de que arranque.
                     if self.t > 0.22 {
-                        if dx.abs() < REACH {
+                        if dx.abs() < traits.reach {
                             self.enter(Mode::Windup);
+                            if self.kind == Kind::BreakingBad {
+                                events.push(Event::Aim);
+                            }
                         } else if self.can_walk(level) {
-                            walk = CHASE_SPEED;
+                            walk = traits.chase;
                         }
                     }
                 }
@@ -173,19 +228,19 @@ impl Guard {
                 }
             },
             Mode::Windup => {
-                if self.t > WINDUP {
+                if self.t > traits.windup {
                     self.landed = false;
                     self.enter(Mode::Strike);
-                    events.push(Event::Swing);
+                    events.push(if self.kind == Kind::Guard { Event::Swing } else { Event::Shoot });
                 }
             }
             Mode::Strike => {
-                if self.t > STRIKE {
+                if self.t > traits.strike {
                     self.enter(Mode::Recover);
                 }
             }
             Mode::Recover => {
-                if self.t > RECOVER {
+                if self.t > traits.recover {
                     self.enter(Mode::Chase);
                 }
             }
@@ -226,14 +281,18 @@ impl Guard {
 
     pub fn frame(&self) -> usize {
         let at = |clip: Clip, seconds: f32| clip.first + ((self.t / seconds) as usize).min(clip.len - 1);
+        let (idle, walk, windup, strike, hurt, death) = match self.kind {
+            Kind::Guard => (guard::IDLE, guard::WALK, guard::WINDUP, guard::STRIKE, guard::HURT, guard::DEATH),
+            Kind::BreakingBad => (hazmat::IDLE, hazmat::WALK, hazmat::AIM, hazmat::SHOOT, hazmat::HURT, hazmat::DEATH),
+        };
         match self.mode {
-            Mode::Patrol | Mode::Chase if self.vel.x.abs() > 1.0 => guard::WALK.first + (self.walked / 5.0) as usize % guard::WALK.len,
-            Mode::Patrol | Mode::Look | Mode::Chase => guard::IDLE.first + (self.t * 4.0) as usize % guard::IDLE.len,
-            Mode::Windup => at(guard::WINDUP, 0.1),
-            Mode::Strike => at(Clip { len: 2, ..guard::STRIKE }, 0.06),
-            Mode::Recover => guard::STRIKE.first + 2,
-            Mode::Stagger => guard::HURT.first,
-            Mode::Dead => at(guard::DEATH, 0.12),
+            Mode::Patrol | Mode::Chase if self.vel.x.abs() > 1.0 => walk.first + (self.walked / 5.0) as usize % walk.len,
+            Mode::Patrol | Mode::Look | Mode::Chase => idle.first + (self.t * 4.0) as usize % idle.len,
+            Mode::Windup => at(windup, 0.1),
+            Mode::Strike => at(Clip { len: 2, ..strike }, 0.07),
+            Mode::Recover => strike.first + 2,
+            Mode::Stagger => hurt.first,
+            Mode::Dead => at(death, 0.12),
         }
     }
 }

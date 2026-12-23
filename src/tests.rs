@@ -7,12 +7,12 @@ use bevy::{math::Vec2, prelude::*, time::TimeUpdateStrategy};
 use crate::{
     bot,
     controls::{Controls, MenuInput},
-    game::{GamePlugin, Shuriken},
-    guard::{self, Guard},
+    game::{Bullet, GamePlugin, Shuriken},
+    guard::{self, Guard, Kind},
     level::Level,
     objects::{Barrel, Crate, Goo},
     player::{Cut, Event, MAX_HP, Player},
-    view::canvas_for,
+    view::{canvas_for, peek},
 };
 
 const DT: f32 = 1.0 / 120.0;
@@ -207,7 +207,7 @@ fn hits_grant_brief_invulnerability() {
 #[test]
 fn guard_chases_and_warns_before_hitting() {
     let level = room();
-    let mut g = Guard::new(Vec2::new(200.0, level.start.y));
+    let mut g = Guard::new(Kind::Guard, Vec2::new(200.0, level.start.y));
     let target = Vec2::new(80.0, level.start.y);
     let (mut events, mut warned) = (vec![], 0.0);
     for _ in 0..600 {
@@ -226,7 +226,7 @@ fn guard_chases_and_warns_before_hitting() {
 #[test]
 fn guards_do_not_walk_off_ledges() {
     let level = room();
-    let mut g = Guard::new(Vec2::new(290.0, level.start.y));
+    let mut g = Guard::new(Kind::Guard, Vec2::new(290.0, level.start.y));
     for _ in 0..3000 {
         g.step(None, &level, DT, &mut vec![]);
         assert!((g.pos.y - level.start.y).abs() < 1.0);
@@ -248,7 +248,7 @@ fn canvas_covers_the_screen_and_keeps_the_ninja_at_a_fifth() {
 fn the_factory_can_be_finished() {
     let level = Level::factory();
     let mut p = Player::new(level.start);
-    let mut guards: Vec<Guard> = level.guards.iter().map(|g| Guard::new(*g)).collect();
+    let mut guards: Vec<Guard> = level.guards.iter().map(|g| Guard::new(g.0, g.1)).collect();
     let (mut events, mut far) = (vec![], 0.0_f32);
     for tick in 0..120 * 90 {
         p.hp = MAX_HP; // Acá se prueba el recorrido, no la habilidad.
@@ -256,12 +256,12 @@ fn the_factory_can_be_finished() {
         let target = p.pos;
         for g in &mut guards {
             g.step(Some(target), &level, DT, &mut vec![]);
-            if let Some((id, area)) = p.slash_hitbox()
+            if let Some((slash, area)) = p.slash_hitbox()
                 && !g.is_dead()
-                && g.last_slash != id
+                && g.last_slash != slash.id
                 && !g.hitbox().intersect(area).is_empty()
             {
-                g.last_slash = id;
+                g.last_slash = slash.id;
                 g.take_hit(2, p.facing);
             }
         }
@@ -354,10 +354,12 @@ impl World {
 const ATTACK: Controls = Controls {
     attack: true,
     x: 0.0,
+    up: false,
     down: false,
     jump_held: false,
     jump: false,
     throw: false,
+    look: Vec2::ZERO,
 };
 const THROW: Controls = Controls {
     attack: false,
@@ -435,4 +437,203 @@ fn toxic_barrels_hurt_a_careless_ninja() {
     assert_eq!(w.one::<Player>().hp, MAX_HP, "la mecha da un respiro");
     w.run(0.5, Controls::default());
     assert!(w.one::<Player>().hp < MAX_HP);
+}
+
+#[test]
+fn crouched_ninja_drops_through_a_catwalk() {
+    let mut sim = Sim::new();
+    sim.p.pos = Vec2::new(160.0, sim.level.start.y + 96.0);
+    let down = Controls {
+        down: true,
+        ..Default::default()
+    };
+    sim.run(0.5, down);
+    assert!(sim.p.crouching && sim.p.pos.y > sim.level.start.y + 40.0, "agachado en la pasarela");
+    sim.run(
+        0.8,
+        Controls {
+            jump: true,
+            jump_held: true,
+            ..down
+        },
+    );
+    assert!((sim.p.pos.y - sim.level.start.y).abs() < 0.1);
+    assert_eq!(sim.count(Event::Jump), 0, "baja en vez de saltar");
+}
+
+const UPWARD: Controls = Controls { up: true, ..ATTACK };
+
+#[test]
+fn upward_cut_reaches_a_catwalk_but_not_through_solid_floor() {
+    for (floor, hurt) in [("=======", true), ("#######", false)] {
+        let rows = format!(
+            "#..........#\n#..........#\n#..........#\n#..E.......#\n#.{floor}..#\n#..........#\n#..........#\n#..........#\n#..P.......#\n############"
+        );
+        let mut w = World::new(&rows);
+        w.run(0.3, UPWARD);
+        assert_eq!(w.one::<Guard>().hp < 4, hurt, "piso {floor}");
+    }
+}
+
+/// Breaking Bad a la derecha, a distancia de tiro, mirando al Ninja.
+fn shootout() -> World {
+    World::new(
+        "#....................#
+#....................#
+#....................#
+#....................#
+#....................#
+#..P.....B.....H.....#
+######################",
+    )
+}
+
+/// Corre hasta que la bala esté a `gap` píxeles del Ninja.
+fn wait_for_bullet(w: &mut World, gap: f32) {
+    for _ in 0..600 {
+        w.run(DT * 1.5, Controls::default());
+        let x = w.one::<Player>().pos.x;
+        let mut q = w.0.world_mut().query::<&Bullet>();
+        if q.iter(w.0.world()).any(|b| b.pos.x - x < gap) {
+            return;
+        }
+    }
+    panic!("no llegó ninguna bala");
+}
+
+#[test]
+fn breaking_bad_shoots_and_a_still_ninja_gets_hit() {
+    let mut w = shootout();
+    assert!(w.one::<Guard>().hp * 3 >= 4 * 4, "al menos un tercio más duro que el guardia");
+    wait_for_bullet(&mut w, 40.0);
+    assert_eq!(w.one::<Player>().hp, MAX_HP);
+    w.run(0.5, Controls::default());
+    assert!(w.one::<Player>().hp < MAX_HP);
+    assert_eq!(w.count::<Barrel>(), 1, "la bala pasa por encima del balde");
+}
+
+#[test]
+fn bullets_are_dodged_by_crouching_jumping_or_cutting_them() {
+    let duck = Controls {
+        down: true,
+        ..Default::default()
+    };
+    for (gap, input) in [(40.0, duck), (62.0, jump(true)), (52.0, ATTACK)] {
+        let mut w = shootout();
+        wait_for_bullet(&mut w, gap);
+        w.run(0.55, input);
+        assert_eq!(w.one::<Player>().hp, MAX_HP, "{input:?}");
+        if input.attack {
+            assert_eq!(w.count::<Bullet>(), 0, "la bala se rompe contra la katana");
+        }
+    }
+}
+
+#[test]
+fn a_bullet_that_hits_a_barrel_blows_it_up() {
+    let mut w = World::new(
+        "#....................#
+#....................#
+#....................#
+#....................#
+#........B...........#
+#........##..........#
+#..P...........H.....#
+######################",
+    );
+    w.run(3.0, Controls::default());
+    assert_eq!(w.count::<Barrel>(), 0);
+}
+
+#[test]
+fn posture_answers_at_once_in_every_moment_of_a_cut() {
+    let down = Controls {
+        down: true,
+        ..Default::default()
+    };
+    for step in 1..30 {
+        // Agacharse en medio de un corte de pie.
+        let mut sim = Sim::new();
+        sim.run(step as f32 * DT, ATTACK);
+        sim.run(DT, down);
+        assert!(sim.p.crouching, "se agacha a los {step} pasos");
+        assert!(sim.p.slash.is_none_or(|s| s.kind == Cut::Low));
+        // Y pararse en medio de un corte agachado.
+        let mut sim = Sim::new();
+        sim.run(0.1, down);
+        sim.run(step as f32 * DT, Controls { attack: true, ..down });
+        sim.run(DT, Controls::default());
+        assert!(!sim.p.crouching, "se para a los {step} pasos");
+        assert!(sim.p.slash.is_none_or(|s| s.kind != Cut::Low));
+    }
+}
+
+#[test]
+fn crouching_mid_cut_keeps_the_hit_and_does_not_repeat_it() {
+    let mut w = World::new(
+        "#..........#
+#..........#
+#..........#
+#..........#
+#..P..E....#
+############",
+    );
+    let down = Controls {
+        down: true,
+        ..Default::default()
+    };
+    w.run(0.02, ATTACK);
+    w.run(0.25, down);
+    assert_eq!(w.one::<Guard>().hp, 2, "un solo golpe");
+}
+
+#[test]
+fn attacks_pressed_during_a_cut_are_not_lost() {
+    let mut sim = Sim::new();
+    sim.run(0.05, ATTACK);
+    sim.run(0.16, ATTACK);
+    assert_eq!(sim.count(Event::Slash), 2);
+    assert_eq!(sim.p.slash.map(|s| s.kind), Some(Cut::Cross));
+    let mut sim = Sim::new();
+    sim.run(0.05, ATTACK);
+    sim.run(0.12, THROW);
+    assert_eq!(sim.count(Event::Throw), 1);
+}
+
+#[test]
+fn the_yellow_suit_shrugs_off_toxic_barrels() {
+    let mut w = World::new(
+        "#..............................#
+#..............................#
+#..............................#
+#..............................#
+#..P..............B.BH.........#
+################################",
+    );
+    let hp = w.one::<Guard>().hp;
+    w.run(1.0, THROW);
+    w.run(2.0, Controls::default());
+    assert_eq!(w.count::<Barrel>(), 0, "explotan los dos");
+    assert_eq!(w.one::<Guard>().hp, hp);
+}
+
+#[test]
+fn looking_around_shows_more_and_never_loses_the_ninja() {
+    let (half, feet) = (Vec2::new(226.0, 142.0), Vec2::new(1000.0, 400.0));
+    for lead in [-40.0, 40.0] {
+        for height in [-6.0, 58.0, 98.0] {
+            let camera = feet + Vec2::new(lead, height);
+            for x in [-1.0, 0.0, 1.0] {
+                for y in [-1.0, 0.0, 1.0] {
+                    let at = peek(camera, Vec2::new(x, y), feet, half);
+                    let body = Rect::from_corners(feet - Vec2::X * 8.0, feet + Vec2::new(8.0, 54.0));
+                    let seen = Rect::from_center_half_size(at, half);
+                    assert!(seen.contains(body.min) && seen.contains(body.max), "{camera} {x} {y}");
+                }
+            }
+        }
+    }
+    // Desde la plataforma más alta se llega a ver el piso, 12 tiles más abajo.
+    let down = peek(feet + Vec2::Y * 58.0, Vec2::NEG_Y, feet, half);
+    assert!(feet.y - (down.y - half.y) > 12.0 * 16.0);
 }

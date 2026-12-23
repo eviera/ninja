@@ -8,7 +8,7 @@ use crate::{
     player::{self, Player},
 };
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 24] = [
     "jump",
     "double_jump",
     "land",
@@ -30,6 +30,9 @@ const NAMES: [&str; 21] = [
     "crate_break",
     "barrel_hit",
     "explosion",
+    "gun_cock",
+    "gunshot",
+    "bullet_cut",
 ];
 
 #[derive(Resource)]
@@ -39,12 +42,20 @@ pub struct SoundPlugin;
 
 impl Plugin for SoundPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load).add_systems(PostUpdate, play);
+        app.add_systems(Startup, (load, start_ambience)).add_systems(PostUpdate, play);
     }
 }
 
 fn load(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(Sounds(NAMES.iter().map(|n| (*n, assets.load(format!("sounds/{n}.wav")))).collect()));
+}
+
+/// Zumbido continuo de la planta.
+fn start_ambience(mut commands: Commands, assets: Res<AssetServer>) {
+    commands.spawn((
+        AudioPlayer::new(assets.load::<AudioSource>("sounds/ambience.wav")),
+        PlaybackSettings::LOOP.with_volume(Volume::Linear(0.55)),
+    ));
 }
 
 fn play(mut fx: MessageReader<Fx>, sounds: Res<Sounds>, player: Query<&Player>, mut commands: Commands, mut count: Local<u32>) {
@@ -69,6 +80,9 @@ fn play(mut fx: MessageReader<Fx>, sounds: Res<Sounds>, player: Query<&Player>, 
             }
             Fx::Guard(guard::Event::Alert, at) => ("enemy_alert", at),
             Fx::Guard(guard::Event::Swing, at) => ("enemy_swing", at),
+            Fx::Guard(guard::Event::Aim, at) => ("gun_cock", at),
+            Fx::Guard(guard::Event::Shoot, at) => ("gunshot", at),
+            Fx::BulletCut(at, _) => ("bullet_cut", at),
             Fx::Hit(at, _) => ("hit", at),
             Fx::GuardDown(at, _) => ("enemy_death", at),
             Fx::Clink(at, _) => ("clink", at),
@@ -87,7 +101,7 @@ fn play(mut fx: MessageReader<Fx>, sounds: Res<Sounds>, player: Query<&Player>, 
         let speed = if matches!(name, "win" | "death" | "pause") {
             1.0
         } else {
-            0.95 + (*count * 37 % 11) as f32 * 0.01
+            0.92 + (*count * 37 % 11) as f32 * 0.015
         };
         commands.spawn((
             AudioPlayer::new(sounds.0[name].clone()),

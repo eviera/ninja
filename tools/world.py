@@ -1,59 +1,132 @@
-"""Escenario: tiles de la fábrica, fondos con parallax, objetos, HUD y tipografía."""
+"""Escenario: fábrica decadente, de noche y con lluvia. Tiles, fondos, objetos, HUD y tipografía.
+
+Todo parte de ruido llevado a rampas cortas con tramado, para que tenga textura de 16 bits.
+"""
 
 import math
 import random
 
-from pixel import Canvas, dither, mix, rgb, sheet
+from pixel import BAYER, Canvas, dither, mix, rgb, sheet
 
 T = 16
 CLEAR = (0, 0, 0, 0)
-INK = rgb("#07080f")
+INK = rgb("#040506")
 
 UP, RIGHT, DOWN, LEFT = 1, 2, 4, 8
 
 
+def ramp(*colors):
+    return [rgb(c) for c in colors]
+
+
+SOLID = ramp("#07090a", "#0c0f11", "#111517", "#171c1f", "#1e2427", "#272e31", "#333b3e")
+WALL = ramp("#171c1e", "#1d2426", "#242c2e", "#2b3537", "#334042", "#3d4a4b", "#4a5857")
+STEEL = ramp("#0a0c0e", "#14181b", "#20262a", "#313a3f", "#48545a", "#667479", "#8e9c9f", "#bcc8c6")
+RUST = ramp("#0e0806", "#1c0f0a", "#2e180f", "#452415", "#5e331c", "#7a4626", "#965d35")
+WOOD = ramp("#0b0806", "#15100b", "#211911", "#2f2418", "#3f3121", "#53422d", "#6c583e", "#8b7455")
+DRUM = ramp("#0d0b06", "#1c170b", "#302712", "#4a3c1a", "#665224", "#836b30", "#a18742")
+
+
+# --- Ruido --------------------------------------------------------------------
+class Noise:
+    """Ruido de valores que se repite cada (pw, ph) celdas, para que las texturas empalmen."""
+
+    def __init__(self, seed, pw, ph):
+        rnd = random.Random(seed)
+        self.pw, self.ph = pw, ph
+        self.grid = [[rnd.random() for _ in range(pw)] for _ in range(ph)]
+
+    def at(self, x, y):
+        x0, y0 = math.floor(x), math.floor(y)
+        fx, fy = x - x0, y - y0
+        fx, fy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        a, b = self.grid[y0 % self.ph], self.grid[(y0 + 1) % self.ph]
+        i, j = x0 % self.pw, (x0 + 1) % self.pw
+        return (a[i] + (a[j] - a[i]) * fx) * (1 - fy) + (b[i] + (b[j] - b[i]) * fx) * fy
+
+
+class Fbm:
+    """Suma de octavas de ruido sobre una imagen de w x h. `cell` es el tamaño de la mancha más grande."""
+
+    def __init__(self, seed, w, h, cell, octaves=4, stretch=1.0):
+        self.layers = []
+        for o in range(octaves):
+            pw = max(1, round(w / cell * 2**o))
+            ph = max(1, round(h / (cell * stretch) * 2**o))
+            self.layers.append((Noise(seed * 101 + o, pw, ph), pw / w, ph / h, 0.5**o))
+        self.total = sum(l[3] for l in self.layers)
+
+    def at(self, x, y):
+        return sum(n.at(x * sx, y * sy) * a for n, sx, sy, a in self.layers) / self.total
+
+
+def tone(colors, v, x, y, strength=0.9):
+    """Elige un color de la rampa para una luz v entre 0 y 1, con tramado."""
+    k = v * len(colors) + (BAYER[y % 4][x % 4] / 16 - 0.47) * strength
+    return colors[max(0, min(len(colors) - 1, int(k)))]
+
+
 # --- Tiles --------------------------------------------------------------------
-def solid_tile(mask, variant):
-    """Bloque metálico. `mask` indica qué lados dan al aire."""
-    c = Canvas(T, T, rgb("#262b3a"))
-    rnd = random.Random(variant * 31 + 7)
-    dark, light = rgb("#1c202d"), rgb("#31384b")
-    c.rect(0, 0, T, 1, light)
-    c.rect(0, 0, 1, T, light)
-    c.rect(0, T - 1, T, 1, dark)
-    c.rect(T - 1, 0, 1, T, dark)
-    if variant == 0:
-        for x, y in ((3, 3), (12, 3), (3, 12), (12, 12)):
-            c.set(x, y, rgb("#4a5470"))
-            c.set(x, y + 1, dark)
-    elif variant == 1:
-        for y in (5, 8, 11):
-            c.rect(3, y, 10, 1, dark)
-            c.rect(3, y + 1, 10, 1, light)
-    elif variant == 2:
-        for i in range(T):
-            c.set(i, T - 1 - i, dark)
-            c.set(i, min(T - 1, T - i), light)
-    for _ in range(5):
-        c.set(rnd.randrange(1, 15), rnd.randrange(4, 15), rnd.choice([dark, light, rgb("#3a2f33")]))
-    edge, shade = rgb("#6a7793"), rgb("#12151f")
+VARIANTS = 16  # Una textura de 64x64 cortada en 4x4 tiles, para que no se note la repetición.
+
+
+def solid_texture():
+    s = 64
+    c = Canvas(s, s)
+    big, fine = Fbm(3, s, s, 32), Fbm(5, s, s, 6, 2)
+    drip = Fbm(8, s, s, 5, 2, 8)
+    for y in range(s):
+        for x in range(s):
+            v = 0.16 + 0.55 * big.at(x, y) + 0.22 * (fine.at(x, y) - 0.5)
+            if drip.at(x, y) > 0.66:
+                v -= 0.14
+            row = y // 32
+            jx, jy = (x + 16 * row) % 32, y % 32
+            if jx == 0 or jy == 0:
+                v = 0.02
+            elif jx == 1 or jy == 1:
+                v += 0.13
+            c.px[y * s + x] = tone(SOLID, v, x, y)
+            if (jx, jy) in ((4, 4), (28, 4), (4, 28), (28, 28)):
+                c.px[y * s + x] = SOLID[6]
+            elif (jx, jy) in ((4, 5), (28, 5), (4, 29), (28, 29)):
+                c.px[y * s + x] = SOLID[0]
+            elif big.at(x + 31, y + 17) > 0.70 and fine.at(x, y) > 0.55:
+                c.px[y * s + x] = tone(RUST, 0.18 + 0.3 * fine.at(x, y), x, y)
+    return c
+
+
+def solid_tile(texture, wear, mask, variant):
+    """Bloque de hormigón y chapa. `mask` indica qué lados dan al aire."""
+    ox, oy = variant % 4 * T, variant // 4 * T
+    c = Canvas(T, T)
+    for y in range(T):
+        for x in range(T):
+            p = texture.get(ox + x, oy + y)
+            # Luz que se apaga al alejarse del borde superior.
+            if mask & UP and y < 9:
+                p = mix(p, rgb("#46514f"), (9 - y) / 9 * 0.45)
+            c.px[y * T + x] = p
     if mask & LEFT:
         c.rect(0, 0, 1, T, INK)
-        c.rect(1, 0, 1, T, edge)
-        c.rect(2, 0, 1, T, rgb("#3d465d"))
+        for y in range(T):
+            c.set(1, y, STEEL[4 if wear.at(oy + y, ox) > 0.45 else 3])
     if mask & RIGHT:
         c.rect(T - 1, 0, 1, T, INK)
-        c.rect(T - 2, 0, 1, T, rgb("#3d465d"))
+        c.rect(T - 2, 0, 1, T, SOLID[1])
     if mask & DOWN:
         c.rect(0, T - 1, T, 1, INK)
-        c.rect(0, T - 3, T, 2, shade)
+        for x in range(T):  # Chorreado que cuelga del canto.
+            c.rect(x, T - 2 - int(wear.at(ox + x, 7) * 4), 1, 1 + int(wear.at(ox + x, 7) * 4), SOLID[0])
     if mask & UP:
-        c.rect(0, 0, T, 1, rgb("#dbe4f5"))
-        c.rect(0, 1, T, 2, rgb("#8d9bb8"))
-        c.rect(0, 3, T, 1, rgb("#566078"))
-        c.rect(0, 4, T, 1, INK)
-        for x in (3, 11):
-            c.set(x, 2, rgb("#566078"))
+        for x in range(T):
+            w = wear.at(ox + x, oy)
+            c.set(x, 0, STEEL[6] if w > 0.5 else STEEL[5] if w > 0.34 else RUST[5])
+            c.set(x, 1, STEEL[4] if w > 0.42 else RUST[4])
+            c.set(x, 2, STEEL[2])
+            c.set(x, 3, INK)
+            if w > 0.62:
+                c.rect(x, 4, 1, 1 + int((w - 0.62) * 22), RUST[2])
         if mask & LEFT:
             c.set(0, 0, INK)
         if mask & RIGHT:
@@ -62,38 +135,41 @@ def solid_tile(mask, variant):
 
 
 def catwalk(left, right):
+    """Pasarela de rejilla oxidada."""
     c = Canvas(T, T)
-    c.rect(0, 0, T, 1, rgb("#ffe08a"))
-    c.rect(0, 1, T, 2, rgb("#e0a526"))
-    c.rect(0, 3, T, 1, rgb("#7d5512"))
-    c.rect(0, 4, T, 1, INK)
+    wear = Fbm(12, T, T, 5, 2)
     for x in range(T):
-        if x % 4 in (0, 1):
-            c.rect(x, 1, 1, 2, rgb("#1b1a1f"))
+        w = wear.at(x, 3)
+        c.set(x, 0, STEEL[6] if w > 0.42 else RUST[6])
+        c.set(x, 1, STEEL[3] if x % 3 else INK)
+        c.set(x, 2, STEEL[2] if x % 3 else INK)
+        c.set(x, 3, RUST[4] if w > 0.5 else STEEL[3])
+        c.set(x, 4, INK)
     for x in range(0, T, 8):
-        c.line(x, 5, x + 3, 8, rgb("#4b556c"))
-        c.line(x + 4, 8, x + 7, 5, rgb("#4b556c"))
-    c.rect(0, 9, T, 1, rgb("#39425a"))
+        c.line(x, 5, x + 3, 8, RUST[3])
+        c.line(x + 4, 8, x + 7, 5, STEEL[2])
+    c.rect(0, 9, T, 1, STEEL[2])
     c.rect(0, 10, T, 1, INK)
     for on, x in ((left, 0), (right, T - 2)):
         if on:
-            c.rect(x, 0, 2, 11, rgb("#566078"))
-            c.rect(x, 0, 2, 1, rgb("#dbe4f5"))
+            c.rect(x, 0, 2, 11, STEEL[3])
+            c.rect(x, 0, 2, 1, STEEL[6])
     return c
 
 
+GOO = ramp("#080d07", "#0e180b", "#162610", "#223915", "#35531b", "#517423", "#7b9c34", "#b4cc62")
+
+
 def toxic(frame):
-    c = Canvas(T, T, rgb("#1f8a3b"))
+    c = Canvas(T, T)
     for x in range(T):
-        h = 3 + round(1.4 * math.sin(2 * math.pi * (x / T + frame / 4)))
-        c.rect(x, 0, 1, h, CLEAR)
-        for y in range(h):
-            c.px[y * T + x] = CLEAR
-        c.set(x, h, rgb("#e9ff9a"))
-        c.set(x, h + 1, rgb("#8df04a"))
-        c.set(x, h + 2, rgb("#4ccf3f"))
-    bx, by = ((3, 9), (4, 7), (11, 11), (12, 8))[frame]
-    c.frame(bx, by, 3, 3, rgb("#8df04a"))
+        h = 3 + round(1.2 * math.sin(2 * math.pi * (x / T + frame / 4)))
+        for y in range(h, T):
+            c.set(x, y, tone(GOO, 0.62 - (y - h) * 0.034, x, y))
+        c.set(x, h, GOO[7] if (x * 5 + frame * 3) % 7 < 3 else GOO[6])
+        c.set(x, h + 1, GOO[5])
+    bx, by = ((3, 9), (4, 8), (11, 11), (12, 9))[frame]
+    c.frame(bx, by, 3, 3, GOO[5])
     return c
 
 
@@ -101,284 +177,442 @@ def toxic_body():
     c = Canvas(T, T)
     for y in range(T):
         for x in range(T):
-            c.set(x, y, rgb("#12602c") if dither(x, y, y / T) else rgb("#1f8a3b"))
-    return c
-
-
-def crate():
-    c = Canvas(32, 32, rgb("#6b4a2b"))
-    for y in range(3, 29, 5):
-        c.rect(3, y, 26, 1, rgb("#4a311b"))
-        c.rect(3, y + 1, 26, 1, rgb("#86603a"))
-    for i in range(3, 29):
-        for k, col in ((-1, "#4a311b"), (0, "#a3774a"), (1, "#86603a"), (2, "#4a311b")):
-            c.set(i, i + k, rgb(col))
-    for k, col in ((0, "#07080f"), (1, "#c9995f"), (2, "#8f683e"), (3, "#4a311b")):
-        c.frame(k, k, 32 - 2 * k, 32 - 2 * k, rgb(col))
-    for x, y in ((2, 2), (27, 2), (2, 27), (27, 27)):
-        c.rect(x, y, 3, 3, rgb("#6a7793"))
-        c.set(x, y, rgb("#dbe4f5"))
-    c.rect(1, 1, 30, 1, rgb("#f0c78a"))
+            c.set(x, y, tone(GOO, 0.24 - y * 0.006, x, y))
     return c
 
 
 def tileset():
-    """16 columnas. Filas 0 a 3: bloques por variante. Fila 4: tiles especiales."""
-    tiles = [solid_tile(m, v) for v in range(4) for m in range(16)]
+    """16 columnas: una fila por variante de bloque y, al final, los tiles especiales."""
+    texture, wear = solid_texture(), Fbm(21, 64, 64, 7, 2)
+    tiles = [solid_tile(texture, wear, m, v) for v in range(VARIANTS) for m in range(16)]
     tiles += [catwalk(False, False), catwalk(True, False), catwalk(False, True), catwalk(True, True)]
     tiles += [toxic(i) for i in range(4)] + [toxic_body()]
-    tiles += [Canvas(T, T)] * (80 - len(tiles))
+    tiles += [Canvas(T, T)] * (16 * (VARIANTS + 1) - len(tiles))
     return sheet(tiles, 16)
 
 
 # --- Fondos -------------------------------------------------------------------
+W, H = 512, 320
+
+
 def sky():
-    """Noche sobre la zona industrial. Se repite horizontalmente cada 512 px."""
-    w, h = 512, 320
-    c = Canvas(w, h)
-    stops = [(0, "#0b0c1e"), (0.35, "#191a3c"), (0.62, "#3a2350"), (0.82, "#73345a"), (1, "#b4524f")]
-    cols = [(p, rgb(q)) for p, q in stops]
-    for y in range(h):
-        v = min(1, y / 235) * 14
-        for x in range(w):
-            k = (math.floor(v) + (1 if dither(x, y, v % 1) else 0)) / 14
-            for (p0, c0), (p1, c1) in zip(cols, cols[1:]):
-                if k <= p1:
-                    c.px[y * w + x] = mix(c0, c1, (k - p0) / (p1 - p0))
-                    break
-            else:
-                c.px[y * w + x] = cols[-1][1]
-    rnd = random.Random(4)
-    for _ in range(110):
-        c.set(rnd.randrange(w), int(rnd.random() ** 1.6 * 150), rgb(rnd.choice(["#ffffff", "#9fb0e6", "#6b6fa8"])))
-    for y in range(-24, 25):  # Luna.
-        for x in range(-24, 25):
-            d = math.hypot(x, y)
-            if d < 21:
-                crater = any(math.hypot(x - a, y - b) < r for a, b, r in ((-7, -5, 5), (6, 6, 4), (8, -8, 3), (-4, 9, 3)))
-                c.set(370 + x, 74 + y, rgb("#d8d3c4" if crater else "#fbf6e2"))
-            elif d < 24 and (x + y) % 2:
-                c.set(370 + x, 74 + y, rgb("#5a4a7a"))
-    for depth, base, lo, hi, body, lit in ((0, 236, 30, 95, "#231b3f", "#c98a4f"), (1, 258, 25, 80, "#150f29", "#ffc566")):
-        x = 0
-        while x < w:
-            bw = min(rnd.randrange(18, 42), w - x)
-            bh = rnd.randrange(lo, hi)
-            c.rect(x, base - bh, bw, h, rgb(body))
-            if rnd.random() < 0.4:
-                c.rect(x + bw // 2, base - bh - 12, 1, 12, rgb(body))
-                c.set(x + bw // 2, base - bh - 12, rgb("#ff4d4d"))
-            for wy in range(base - bh + 5, h, 7):
-                for wx in range(x + 3, x + bw - 3, 5):
-                    if rnd.random() < 0.26:
-                        c.rect(wx, wy, 2, 3, rgb(lit))
-            x += bw
+    """Cielo cerrado, con la luna detrás de las nubes y el resplandor sucio de la ciudad."""
+    c = Canvas(W, H)
+    night = ramp("#07090c", "#0a0d11", "#0e1216", "#13181c", "#191f23", "#20272a", "#293031", "#353a37", "#464538", "#5a5138", "#6f5e39")
+    clouds, wisps = Fbm(31, W, H, 128, 5, 0.45), Fbm(33, W, H, 40, 3, 0.35)
+    for y in range(H):
+        glow = max(0.0, min(1.0, (y - 95) / 150)) ** 1.5
+        for x in range(W):
+            n = clouds.at(x, y)
+            v = 0.10 + 0.36 * n + 0.72 * glow * (0.55 + 0.6 * n)
+            d = math.hypot(x - 356, (y - 78) * 1.05)
+            veil = max(0.0, (wisps.at(x, y) * 0.5 + n * 0.5 - 0.40) * 5)
+            if d < 17:
+                v = max(v, 0.95 - veil * 0.5)
+                pale = ramp("#20272a", "#3a4240", "#5f6659", "#8b8d78", "#b3b096", "#cdc8ab")
+                c.px[y * W + x] = tone(pale, v - 0.10 * (math.hypot(x - 350, y - 74) < 6), x, y)
+                continue
+            if d < 90:
+                v += 0.30 * (1 - d / 90) ** 2 * (1.1 - min(1, veil * 0.5))
+            c.px[y * W + x] = tone(night, v, x, y)
     return c
 
 
 def skyline():
-    """Siluetas de la fábrica: chimeneas, tanques y cañerías. Se repite cada 512 px."""
-    w, h = 512, 320
-    c = Canvas(w, h)
-    body, rim, dark = rgb("#0f1222"), rgb("#2a3152"), rgb("#0a0c18")
-    c.rect(0, 262, w, h, body)
-    c.rect(0, 262, w, 1, rim)
-    for x, cw, ch in ((30, 18, 170), (62, 14, 135), (300, 20, 185), (336, 14, 150)):
-        for y in range(262 - ch, 262):
-            flare = round(3 * max(0, (y - 200) / 62))
+    """Siluetas de la planta: chimeneas con humo, grúa, tanques y cañerías."""
+    c = Canvas(W, H)
+    rnd = random.Random(6)
+    far, body, rim = rgb("#12171a"), rgb("#090c0e"), rgb("#232b2d")
+    amber, red = rgb("#a87a34"), rgb("#8e1f1a")
+    smoke, puff = Fbm(41, W, H, 48, 4), Fbm(43, W, H, 14, 2)
+    stacks = ((34, 15, 176), (66, 11, 142), (306, 17, 196), (338, 12, 158))
+    for x0, cw, ch in stacks:  # Humo que se va con el viento.
+        for y in range(0, 262 - ch):
+            up = (262 - ch - y) / 110
+            if up > 1:
+                continue
+            for x in range(W):
+                dx = ((x - (x0 + cw / 2) - up**1.4 * 120 + W / 2) % W) - W / 2
+                spread = 6 + up * 34
+                v = (1 - abs(dx) / spread) * (1 - up) * 1.3 + (smoke.at(x, y) + puff.at(x, y) * 0.4 - 0.75) * 1.4
+                if abs(dx) < spread and v > 0.12:
+                    c.set(x, y, (30, 34, 34, (70, 110, 150)[min(2, int(v * 4 + BAYER[y % 4][x % 4] / 16))]))
+    x = 0
+    while x < W:  # Galpones lejanos, casi sin luces.
+        bw, bh = min(rnd.randrange(26, 64), W - x), rnd.randrange(24, 74)
+        c.rect(x, 262 - bh, bw, H, far)
+        if rnd.random() < 0.5:
+            for i in range(0, bw - 7, 8):  # Techo en diente de sierra.
+                for k in range(7):
+                    c.rect(x + i + k, 262 - bh - k, 1, k, far)
+        for _ in range(rnd.randrange(0, 3)):
+            c.rect(x + rnd.randrange(3, max(4, bw - 4)), 262 - rnd.randrange(6, bh), 2, 2, rnd.choice([amber, rgb("#5b4a2a")]))
+        x += bw
+    c.rect(0, 266, W, H, body)
+    c.rect(0, 266, W, 1, rim)
+    for x, cw, ch in stacks:
+        for y in range(262 - ch, 270):
+            flare = round(4 * max(0, (y - 190) / 72))
             c.rect(x - flare, y, cw + 2 * flare, 1, body)
             c.set(x - flare, y, rim)
-        c.rect(x - 2, 262 - ch, cw + 4, 5, body)
-        c.rect(x - 2, 262 - ch, cw + 4, 1, rim)
-        for k in (22, 34):
-            c.rect(x, 262 - ch + k, cw, 5, rgb("#4a1c2c"))
-        c.rect(x + cw // 2 - 1, 262 - ch - 3, 2, 2, rgb("#ff4d4d"))
-    for cx, r, ty in ((130, 30, 190), (200, 26, 205), (430, 36, 180)):  # Tanques.
-        for y in range(ty - r // 2, 262):
+        c.rect(x - 1, 262 - ch, cw + 2, 3, body)
+        for k in range(14, ch, 26):
+            c.rect(x - 1, 262 - ch + k, cw + 2, 1, rgb("#1a2022"))
+        c.set(x + cw // 2, 262 - ch - 1, red)
+        c.set(x + cw // 2, 262 - ch, red)
+    mast = 226  # Grúa torre reticulada.
+    for y in range(96, 268, 6):
+        c.rect(mast, y, 1, 6, body)
+        c.rect(mast + 6, y, 1, 6, body)
+        c.line(mast, y, mast + 6, y + 6, body)
+        c.line(mast + 6, y, mast, y + 6, body)
+    for x in range(mast - 40, mast + 92, 6):
+        c.line(x, 100, x + 6, 100, body)
+        c.line(x, 95, x + 6, 95, body)
+        c.line(x, 100, x + 3, 95, body)
+        c.line(x + 3, 95, x + 6, 100, body)
+    c.line(mast + 3, 82, mast - 38, 95, body)
+    c.line(mast + 3, 82, mast + 84, 95, body)
+    c.rect(mast + 2, 82, 3, 14, body)
+    c.rect(mast - 40, 100, 14, 9, body)
+    c.rect(mast + 70, 100, 1, 58, body)
+    c.rect(mast + 68, 158, 5, 4, body)
+    c.set(mast + 3, 81, red)
+    for cx, r, ty in ((130, 28, 196), (184, 22, 212), (438, 34, 186)):  # Tanques.
+        for y in range(ty - r // 2, 270):
             half = r if y >= ty else round(r * math.sqrt(max(0, 1 - ((ty - y) / (r / 2)) ** 2)))
             c.rect(cx - half, y, half * 2, 1, body)
             c.set(cx - half, y, rim)
-        for y in range(ty, 262, 16):
-            c.rect(cx - r, y, 2 * r, 1, rgb("#1a1f38"))
-    for y0 in (228, 236):
-        c.rect(0, y0, w, 4, dark)
-        c.rect(0, y0, w, 1, rim)
-    for x in range(12, w, 64):
-        c.rect(x, 226, 5, 40, dark)
-    for x, y in ((155, 215), (236, 246), (395, 210), (470, 248), (92, 247)):
-        c.rect(x, y, 3, 3, rgb("#ffc566"))
+        for y in range(ty, 266, 14):
+            c.rect(cx - r, y, 2 * r, 1, rgb("#12171a"))
+        for y in range(ty - 4, 266, 3):
+            c.rect(cx + r - 8, y, 4, 1, rgb("#1a2022"))
+    for y0 in (232, 240):
+        c.rect(0, y0, W, 4, body)
+        c.rect(0, y0, W, 1, rim)
+    for x in range(12, W, 64):
+        c.rect(x, 230, 4, 40, body)
+    for x, y in ((155, 222), (396, 214), (92, 252)):
+        c.rect(x, y, 3, 2, amber)
     return c
 
 
-def haze(c):
-    """Aclara el fondo: el Ninja va de negro y tiene que recortarse contra la pared."""
-    c.px = [mix(p, rgb("#7f90bd"), 0.20) if p[3] else p for p in c.px]
+def rain():
+    """Lluvia fina, 512x320, repetible en ambos ejes."""
+    c = Canvas(W, H)
+    rnd = random.Random(77)
+    for _ in range(420):
+        x, y, n = rnd.randrange(W), rnd.randrange(H), rnd.randrange(7, 17)
+        a = rnd.choice((34, 50, 72))
+        for i in range(n):
+            c.px[((y + i) % H) * W + (x - i // 5) % W] = (150, 170, 176, a)
     return c
 
 
-def back_wall(window):
-    """Pared interior, oscura y con poco contraste para que se destaquen los personajes. 128x128."""
+def fog():
+    """Niebla baja, 512x96."""
+    c = Canvas(W, 96)
+    n = Fbm(51, W, 96, 96, 4, 0.5)
+    for y in range(96):
+        fall = math.sin(math.pi * y / 95) ** 1.3
+        for x in range(W):
+            v = (n.at(x, y) - 0.36) * 2.4 * fall
+            k = int(max(0, min(1, v)) * 5 + BAYER[y % 4][x % 4] / 16)
+            if k:
+                c.px[y * W + x] = (112, 128, 122, min(k, 5) * 11)
+    return c
+
+
+def vignette():
+    """Oscurece los bordes de la pantalla. Se estira al tamaño del lienzo."""
+    w, h = 240, 150
+    c = Canvas(w, h)
+    for y in range(h):
+        for x in range(w):
+            d = math.hypot((x - w / 2) / (w / 2), (y - h / 2) / (h / 2) * 0.92)
+            c.px[y * w + x] = (3, 4, 5, round(max(0.0, min(1.0, (d - 0.62) / 0.78)) ** 1.4 * 215))
+    return c
+
+
+# --- Paredes ------------------------------------------------------------------
+def wall_base(seed):
     s = 128
-    c = Canvas(s, s, rgb("#171b2b"))
-    lo, hi = rgb("#111422"), rgb("#1f2539")
-    for y in range(0, s, 32):
-        off = 32 if (y // 32) % 2 else 0
-        c.rect(0, y, s, 1, hi)
-        c.rect(0, y + 31, s, 1, lo)
-        for x in range(off, s, 64):
-            c.rect(x, y, 1, 32, lo)
-            c.rect((x + 1) % s, y, 1, 32, hi)
-            for px, py in ((5, 5), (59, 5), (5, 27), (59, 27)):
-                c.set((x + px) % s, y + py, rgb("#2a3150"))
-    if window:
-        x0, y0, ww, hh = 24, 20, 80, 58
-        c.rect(x0 - 4, y0 - 4, ww + 8, hh + 8, lo)
-        c.frame(x0 - 3, y0 - 3, ww + 6, hh + 6, rgb("#323b5a"))
-        for y in range(y0, y0 + hh):
-            for x in range(x0, x0 + ww):
-                c.px[y * s + x] = CLEAR
-        for x in range(x0 + 19, x0 + ww - 1, 20):
-            c.rect(x, y0, 2, hh, rgb("#242b44"))
-        for y in (y0 + 18, y0 + 38):
-            c.rect(x0, y, ww, 2, rgb("#242b44"))
-        c.rect(x0 - 4, y0 + hh + 1, ww + 8, 3, rgb("#3c4669"))
-    else:
-        for x, col in ((20, "#232a42"), (30, "#1d2338")):  # Cañerías verticales.
-            c.rect(x, 0, 7, s, rgb(col))
-            c.rect(x + 1, 0, 1, s, rgb("#364063"))
-            c.rect(x + 6, 0, 1, s, lo)
-            for y in (24, 88):
-                c.rect(x - 1, y, 9, 4, rgb("#2d3553"))
-        c.rect(72, 40, 34, 44, lo)  # Tablero eléctrico.
-        c.rect(73, 41, 32, 42, rgb("#202740"))
-        for i, col in enumerate(("#ff4d4d", "#ffc566", "#5ad16a", "#5ad16a")):
-            c.rect(77 + i * 7, 46, 3, 3, rgb(col))
-        for y in range(56, 78, 4):
-            c.rect(77, y, 24, 1, lo)
-    return haze(c)
+    c = Canvas(s, s)
+    big, fine = Fbm(60, s, s, 64), Fbm(61, s, s, 6, 2)
+    drip, patch = Fbm(62, s, s, 9, 3, 9), Fbm(63 + seed, s, s, 42, 3)
+    for y in range(s):
+        for x in range(s):
+            v = 0.20 + 0.46 * big.at(x, y) + 0.16 * (fine.at(x, y) - 0.5)
+            if drip.at(x, y) > 0.60:
+                v -= 0.12
+            jx, jy = x % 64, y % 64
+            if jx == 0 or jy == 0:
+                v = 0.06
+            elif jx == 1 or jy == 1:
+                v += 0.10
+            p = tone(WALL, v, x, y)
+            edge = min(x, y, s - 1 - x, s - 1 - y)
+            if edge > 5 and patch.at(x, y) > 0.68:  # Revoque caído: asoma el ladrillo.
+                bx, by = (x + 5 * (y // 5 % 2)) % 10, y % 5
+                p = rgb("#15110f") if bx == 0 or by == 0 else tone(RUST, 0.30 + 0.22 * fine.at(x, y), x, y)
+            c.px[y * s + x] = p
+    return c
+
+
+def pipe_v(c, x, w, y0=0, y1=128, rusty=True):
+    wear = Fbm(70 + x, 128, 128, 8, 2)
+    for y in range(y0, y1):
+        for i in range(w):
+            v = 0.62 - abs(i / (w - 1) - 0.28) * 0.75
+            colors = RUST if rusty and wear.at(x + i, y) > 0.56 else STEEL
+            c.set(x + i, y, tone(colors, v * (0.8 if colors is STEEL else 1.0), x + i, y))
+    c.rect(x - 1, y0, 1, y1 - y0, rgb("#0c1011"))
+    c.rect(x + w, y0, 2, y1 - y0, rgb("#0c1011"))
+
+
+def wall(kind):
+    """Pared interior de 128x128: "plain", "pipes", "window" o "panel"."""
+    c = wall_base(dict(plain=0, pipes=1, window=2, panel=3)[kind])
+    dark = rgb("#0a0d0e")
+    if kind == "pipes":
+        pipe_v(c, 22, 9)
+        pipe_v(c, 36, 5, rusty=False)
+        for y in (18, 82):
+            c.rect(19, y, 27, 5, STEEL[2])
+            c.rect(19, y, 27, 1, STEEL[4])
+            c.rect(19, y + 5, 27, 1, dark)
+        for y in range(128):  # Cadena colgando.
+            if y % 6 < 4:
+                c.set(98 + (y // 6 % 2), y, STEEL[3])
+                c.set(100 - (y // 6 % 2), y, STEEL[2])
+    elif kind == "window":
+        x0, y0, ww, hh = 22, 14, 84, 74
+        rnd = random.Random(8)
+        c.rect(x0 - 4, y0 - 4, ww + 8, hh + 8, dark)
+        for gx in range(6):
+            for gy in range(5):
+                x, y = x0 + gx * 14, y0 + gy * 15
+                state = rnd.choice(["open", "open", "dirty", "dirty", "broken"])
+                for j in range(14):
+                    for i in range(13):
+                        p = CLEAR if state == "open" else (30, 40, 38, 150)
+                        if state == "broken" and i + j * 0.7 + (i * 7 + j * 3) % 4 > 11:
+                            p = CLEAR
+                        if state == "dirty" and (i - j) % 9 < 2:
+                            p = (74, 88, 82, 120)
+                        c.px[(y + j) * 128 + x + i] = p
+        c.rect(x0 - 4, y0 + hh + 3, ww + 8, 2, STEEL[4])
+        c.rect(x0 - 4, y0 + hh + 5, ww + 8, 1, dark)
+        for x in (30, 57, 88):  # Óxido que chorrea del marco.
+            for y in range(94, 94 + 12 + x % 13):
+                c.set(x, y, (69, 36, 21, 170))
+    elif kind == "panel":
+        c.rect(70, 34, 36, 54, dark)
+        for y in range(35, 87):
+            for x in range(71, 105):
+                c.set(x, y, tone(STEEL, 0.34 - (y - 35) * 0.003, x, y))
+        c.rect(71, 35, 34, 1, STEEL[4])
+        c.rect(87, 36, 1, 51, dark)
+        for i, col in enumerate(("#8e1f1a", "#2a2f2c", "#a87a34")):
+            c.rect(75 + i * 4, 40, 2, 2, rgb(col))
+        for y in range(62, 82, 3):
+            c.rect(75, y, 9, 1, dark)
+        c.rect(92, 46, 8, 11, rgb("#5f4c1e"))
+        for x, y in ((96, 48), (95, 49), (95, 50), (94, 51), (96, 51), (95, 52), (95, 53), (94, 54)):
+            c.set(x, y, INK)
+        c.rect(84, 88, 3, 40, STEEL[1])
+        c.rect(84, 88, 1, 40, STEEL[3])
+        for x in range(8, 52):  # Conductos que cruzan.
+            c.set(x, 100, STEEL[1])
+    return c
 
 
 def column():
-    """Columna estructural del interior, 24x128."""
+    """Viga de acero remachada, 24x128."""
     c = Canvas(24, 128)
-    c.rect(0, 0, 24, 128, rgb("#10131f"))
-    c.rect(1, 0, 4, 128, rgb("#283048"))
-    c.rect(19, 0, 4, 128, rgb("#1c2236"))
-    c.rect(1, 0, 1, 128, rgb("#3a4564"))
-    for y in range(0, 128, 16):
-        c.line(5, y, 18, y + 15, rgb("#222940"))
-        c.line(18, y, 5, y + 15, rgb("#1a2034"))
-    return haze(c)
+    wear = Fbm(81, 128, 128, 12, 3)
+    for y in range(128):
+        for x in range(24):
+            flange = x < 6 or x >= 18
+            v = (0.46 if x < 6 else 0.26 if flange else 0.12) - (0.12 if x in (5, 23) else 0) + (0.16 if x == 0 else 0)
+            colors = RUST if wear.at(x, y) > 0.55 else STEEL
+            c.px[y * 24 + x] = tone(colors, v + (wear.at(x, y) - 0.5) * 0.2, x, y)
+        c.set(6, y, INK)
+    for y in range(6, 128, 16):
+        for x in (2, 20):
+            c.set(x, y, STEEL[5])
+            c.set(x, y + 1, INK)
+    return c
 
 
 # --- Objetos ------------------------------------------------------------------
 def lamp():
-    """Lámpara colgante con cono de luz tramado. 96x112, anclada arriba al centro."""
-    c = Canvas(96, 112)
-    for y in range(14, 112):
-        half = 7 + (y - 14) * 0.40
-        for x in range(96):
-            d = abs(x - 47.5) / half
+    """Lámpara de sodio con cono de luz sucio. 128x144, anclada arriba al centro."""
+    w, h = 128, 144
+    c = Canvas(w, h)
+    dust = Fbm(91, w, h, 22, 3)
+    for y in range(12, h):
+        half = 6 + (y - 12) * 0.42
+        for x in range(w):
+            d = abs(x - w / 2 + 0.5) / half
             if d < 1:
-                t = (1 - (y - 14) / 98) * (1 - d * d)
-                if dither(x, y, t * 0.75):
-                    c.set(x, y, (255, 226, 150, 46))
-                else:
-                    c.set(x, y, (255, 226, 150, 14))
-    c.rect(47, 0, 2, 6, rgb("#07080f"))
-    for i, y in enumerate(range(6, 12)):
-        c.rect(44 - i, y, 8 + 2 * i, 1, rgb("#3c4669" if i else "#6a7793"))
-    c.rect(39, 12, 18, 2, rgb("#fff6cf"))
+                v = (1 - (y - 12) / (h - 12)) ** 1.2 * (1 - d * d) * (0.65 + 0.7 * dust.at(x, y))
+                k = int(v * 6 + BAYER[y % 4][x % 4] / 16)
+                if k:
+                    c.set(x, y, (214, 150, 66, min(k, 6) * 15))
+    m = w // 2
+    c.rect(m - 1, 0, 2, 5, INK)
+    for i, y in enumerate(range(5, 10)):
+        c.rect(m - 3 - i, y, 6 + 2 * i, 1, STEEL[1 if i > 1 else 3])
+    c.rect(m - 7, 10, 14, 1, rgb("#ffe3a6"))
+    c.rect(m - 6, 11, 12, 1, rgb("#e0a24a"))
     return c
 
 
 def fan(frame):
-    """Extractor de aire de 48x48."""
-    c = Canvas(48, 48)
-    for y in range(48):
-        for x in range(48):
-            dx, dy = x - 23.5, y - 23.5
+    """Extractor industrial de 64x64 con luz fría del otro lado."""
+    s = 64
+    c = Canvas(s, s)
+    grime = Fbm(95, s, s, 9, 2)
+    for y in range(s):
+        for x in range(s):
+            dx, dy = x - 31.5, y - 31.5
             d = math.hypot(dx, dy)
-            if d > 23.5:
+            if d > 31.5:
                 continue
-            if d > 20:
-                c.set(x, y, rgb("#3c4669") if dx + dy < 0 else rgb("#232a42"))
+            if d > 27:
+                v = 0.30 + 0.35 * max(0, (-dx - dy) / d) + (grime.at(x, y) - 0.5) * 0.3
+                c.set(x, y, tone(RUST if grime.at(x, y) > 0.62 else STEEL, v, x, y))
             else:
-                a = (math.degrees(math.atan2(dy, dx)) + frame * 22.5 + d * 2.2) % 90
-                c.set(x, y, rgb("#5a6788") if d < 4 else rgb("#343d5c") if a < 38 else rgb("#0b0d17"))
-    for x in (12, 23, 35):
-        c.rect(x, 3, 1, 42, rgb("#2d3553"))
+                a = (math.degrees(math.atan2(dy, dx)) + frame * 18 + d * 1.6) % 72
+                if d < 6:
+                    c.set(x, y, tone(STEEL, 0.42 - (dx + dy) * 0.03, x, y))
+                elif a < 42:
+                    c.set(x, y, tone(STEEL, 0.10 + a * 0.004, x, y))
+                else:
+                    c.set(x, y, tone(ramp("#141b1d", "#1f2a2c", "#2e3c3d", "#425352"), 0.9 - d * 0.02, x, y))
+    for k in (10, 20, 31, 43, 53):
+        half = round(math.sqrt(max(0, 27**2 - (k - 31.5) ** 2)))
+        c.rect(k, 32 - half, 1, 2 * half, INK)
     return c
 
 
 def barrel():
+    """Tacho de residuos, abollado y con pérdidas."""
     c = Canvas(20, 26)
-    c.rect(1, 1, 18, 24, rgb("#d8962a"))
-    c.rect(1, 1, 3, 24, rgb("#f6c65a"))
-    c.rect(14, 1, 5, 24, rgb("#8f5d18"))
+    wear = Fbm(97, 32, 32, 7, 2)
+    for y in range(1, 25):
+        for x in range(1, 19):
+            v = 0.72 - abs((x - 1) / 17 - 0.26) * 0.85 + (wear.at(x, y) - 0.5) * 0.3
+            c.set(x, y, tone(RUST if wear.at(x, y) > 0.58 else DRUM, v, x, y))
     for y in (1, 8, 17, 24):
-        c.rect(0, y, 20, 1, rgb("#5e3b10"))
-    c.rect(6, 10, 7, 6, rgb("#17131a"))
-    for x, y in ((9, 11), (8, 13), (10, 13), (9, 12)):
-        c.set(x, y, rgb("#8df04a"))
+        c.rect(0, y, 20, 1, DRUM[1])
+        c.rect(2, y, 6, 1, DRUM[5])
+    c.rect(5, 10, 9, 6, rgb("#0d0c08"))
+    for x, y in ((9, 10), (8, 11), (9, 11), (10, 11), (7, 13), (8, 13), (10, 13), (11, 13), (7, 14), (11, 14)):
+        c.set(x, y, DRUM[6])
+    for x, y0, n in ((14, 2, 7), (15, 2, 12), (3, 18, 5)):  # Pérdidas.
+        for y in range(y0, y0 + n):
+            c.set(x, y, GOO[6 if y > y0 + n - 3 else 5])
     c.outline(INK)
+    return c
+
+
+def crate():
+    """Cajón de madera húmeda con herrajes."""
+    s = 32
+    c = Canvas(s, s)
+    grain, spots = Fbm(99, s, s, 16, 3, 0.16), Fbm(98, s, s, 9, 2)
+    for y in range(s):
+        for x in range(s):
+            v = 0.24 + 0.42 * grain.at(x, y) - (0.14 if spots.at(x, y) > 0.6 else 0) + (0.10 if y < 8 else 0)
+            if y % 8 == 0:
+                v = 0.02
+            elif y % 8 == 1:
+                v += 0.12
+            if x in (1, 2, 3, 4, 27, 28, 29, 30) or abs(x - y) < 3:
+                v = 0.34 + 0.34 * grain.at(y, x) + (0.10 if x in (1, 27) or x - y == 2 else 0) - (0.2 if x in (4, 30) or x - y == -2 else 0)
+            c.px[y * s + x] = tone(WOOD, v, x, y)
+    for x, y in ((1, 1), (25, 1), (1, 25), (25, 25)):
+        for j in range(6):
+            for i in range(6):
+                c.set(x + i, y + j, tone(STEEL, 0.40 - (i + j) * 0.025, i, j))
+        c.set(x + 2, y + 2, STEEL[6])
+    c.rect(1, 0, 30, 1, WOOD[6])
+    c.frame(0, 0, s, s, INK)
+    c.rect(1, 0, 30, 1, WOOD[6])
     return c
 
 
 def goo():
     """Líquido radioactivo: dos gotas, charco y charco que se seca. Cuadros de 16x8."""
-    lit, mid, low = rgb("#e9ff9a"), rgb("#8df04a"), rgb("#2f9e3a")
     out = []
-    for w, h in ((5, 5), (4, 6)):
+    for w, h in ((4, 4), (3, 5)):
         c = Canvas(16, 8)
         x, y = 8 - w // 2, 7 - h
-        c.rect(x, y, w, h, mid)
-        for i, j in ((x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)):
-            c.px[j * 16 + i] = CLEAR
-        c.set(x + 1, y + 1, lit)
-        c.rect(x + 1, y + h - 1, w - 2, 1, low)
+        c.rect(x, y, w, h, GOO[5])
+        c.px[y * 16 + x] = c.px[y * 16 + x + w - 1] = CLEAR
+        c.set(x + 1, y + 1, GOO[7])
+        c.rect(x, y + h - 1, w, 1, GOO[3])
         out.append(c)
-    for w in (15, 9):
+    for w, bright in ((15, 1), (11, 0)):
         c = Canvas(16, 8)
-        c.rect(8 - w // 2, 6, w, 2, mid)
-        c.rect(8 - w // 2 + 1, 5, w - 2, 1, lit)
-        c.rect(8 - w // 2, 7, w, 1, low)
-        c.set(6, 3, mid)
+        x = 8 - w // 2
+        c.rect(x, 6, w, 2, GOO[4])
+        c.rect(x + 1, 5, w - 2, 1, GOO[6 + bright] if bright else GOO[5])
+        c.rect(x, 7, w, 1, GOO[2])
+        if bright:
+            c.set(6, 3, GOO[5])
+            c.set(10, 4, GOO[6])
         out.append(c)
     return out
 
 
 def explosion(frame):
-    """Explosión verde de 80x80, seis cuadros."""
-    c = Canvas(80, 80)
-    rnd = random.Random(9)
-    blobs = [(rnd.uniform(0, 2 * math.pi), rnd.uniform(0.3, 1), rnd.uniform(0.5, 1)) for _ in range(16)]
-    grow = (10, 20, 27, 31, 34, 36)[frame]
-    size = (9, 12, 12, 10, 7, 4)[frame]
-    for y in range(80):
-        for x in range(80):
-            k = min(math.hypot(x - 39.5 - math.cos(a) * grow * r, y - 39.5 - math.sin(a) * grow * r) / (size * z) for a, r, z in blobs)
-            if k < 1:
-                heat = k + frame * 0.16
-                c.set(x, y, rgb("#ffffff" if heat < 0.45 else "#e9ff9a" if heat < 0.8 else "#8df04a" if heat < 1.2 else "#2f9e3a"))
+    """Bola de fuego sucia que se vuelve humo. Ocho cuadros de 112x112."""
+    s = 112
+    c = Canvas(s, s)
+    n, m = Fbm(110 + frame, s, s, 30, 4), Fbm(130, s, s, 12, 2)
+    radius = (13, 27, 36, 41, 45, 48, 50, 52)[frame]
+    fire = ramp("#1a0d08", "#3b170b", "#6b2a0f", "#a34a14", "#d37e25", "#efb54c", "#fff0c0", "#fffbe8")
+    smoke = ramp("#0a0c0b", "#111413", "#191d1b", "#232825", "#2f3530")
+    for y in range(s):
+        for x in range(s):
+            dx, dy = x - s / 2 + 0.5, y - s / 2 + 0.5 + frame * 1.5
+            d = math.hypot(dx, dy) / radius
+            v = n.at(x, y) * 1.5 + 0.25 - d * 1.05
+            if v <= 0.10:
+                continue
+            heat = v * 1.25 + (0.62, 0.42, 0.18, -0.06, -0.30, -0.6, -1, -1)[frame]
+            if heat > 0.16:
+                p = tone(fire, heat, x, y)
+                if m.at(x, y) > 0.60 and heat < 0.75:
+                    p = tone(GOO, 0.45 + heat * 0.5, x, y)
+                c.set(x, y, p)
+            else:
+                solid = min(1.0, v * 2.2) * (1, 1, 1, 0.95, 0.8, 0.62, 0.42, 0.22)[frame]
+                if dither(x, y, solid):
+                    c.set(x, y, tone(smoke, 0.25 + v * 0.8, x, y))
     return c
 
 
 def exit_door():
+    """Portón del montacargas."""
     c = Canvas(56, 80)
-    c.rect(2, 2, 52, 78, rgb("#39425a"))
-    c.frame(2, 2, 52, 78, rgb("#8d9bb8"))
-    c.rect(8, 18, 40, 62, rgb("#141827"))
-    for x in (9, 29):
-        c.rect(x, 19, 18, 61, rgb("#4d5872"))
-        c.rect(x, 19, 1, 61, rgb("#8d9bb8"))
-        c.rect(x + 3, 26, 12, 14, rgb("#1d8f58"))
-        c.rect(x + 3, 26, 12, 1, rgb("#8dffc0"))
-    for i in range(0, 52, 8):
+    wear = Fbm(140, 64, 80, 12, 3)
+    for y in range(2, 80):
+        for x in range(2, 54):
+            frame = x < 8 or x >= 48 or y < 18
+            v = 0.40 if frame else 0.30 - 0.12 * ((x - 8) % 20 > 16) + 0.10 * (y % 10 == 0) - 0.12 * (y % 10 == 9)
+            c.set(x, y, tone(RUST if wear.at(x, y) > 0.6 else STEEL, v + (wear.at(x, y) - 0.5) * 0.3, x, y))
+    c.rect(8, 18, 40, 1, INK)
+    c.rect(27, 18, 2, 62, INK)
+    for i in range(0, 48, 8):
         for k in range(4):
-            c.rect(3 + i + k, 13 - k, min(4, 50 - i - k), 1, rgb("#f2b632"))
-    c.rect(18, 4, 20, 5, rgb("#0c3a26"))
-    c.rect(20, 5, 16, 3, rgb("#7dffb4"))
+            c.rect(4 + i + k, 14 - k, min(4, 49 - i - k), 1, rgb("#7d6426"))
+    c.rect(20, 4, 16, 5, INK)
+    c.rect(21, 5, 14, 3, rgb("#7fae6a"))
+    c.rect(21, 5, 14, 1, rgb("#c6e6ac"))
     c.outline(INK)
     return c
 
@@ -392,25 +626,34 @@ def shuriken(frame):
             d = math.hypot(dx, dy)
             a = (math.atan2(dy, dx) + a0) % (math.pi / 2)
             if 1.0 < d < 5.05 * (1 - 0.72 * a / (math.pi / 2)) + 0.4:
-                c.set(x, y, rgb("#f4f8ff") if a < 0.45 else rgb("#8fa3c4"))
+                c.set(x, y, rgb("#d5dedc") if a < 0.45 else rgb("#66757a"))
     c.outline(INK)
+    return c
+
+
+def bullet():
+    """Bala trazadora, 14x5, apuntando a la derecha."""
+    c = Canvas(14, 5)
+    for x in range(14):
+        c.set(x, 2, (255, 214, 130, 40 + x * 14) if x < 9 else rgb("#fff3cf"))
+    for x in range(8, 13):
+        c.set(x, 1, rgb("#d08a3a"))
+        c.set(x, 3, rgb("#a35a20"))
+    c.set(13, 2, rgb("#ffffff"))
     return c
 
 
 # --- HUD ----------------------------------------------------------------------
 def hud_frame():
-    """Marco de la barra de vida: 124x18, con hueco útil de 100x8 en (20, 5)."""
-    c = Canvas(124, 18)
-    c.rect(18, 3, 104, 12, rgb("#8d9bb8"))
-    c.rect(19, 4, 102, 10, rgb("#12151f"))
-    c.rect(1, 1, 16, 16, rgb("#4a5470"))
-    c.frame(1, 1, 16, 16, rgb("#8d9bb8"))
-    c.rect(4, 3, 11, 12, rgb("#14161c"))  # Cabeza encapuchada.
-    c.rect(5, 3, 8, 1, rgb("#454b5a"))
-    c.rect(7, 7, 8, 3, rgb("#eab58c"))
-    c.rect(7, 7, 8, 1, rgb("#b67a57"))
-    c.rect(10, 8, 2, 1, rgb("#ffffff"))
-    c.rect(12, 8, 1, 1, rgb("#0a0a0d"))
+    """Marco de la barra de vida: 108x12, con hueco útil de 100x5 en (4, 3)."""
+    c = Canvas(108, 12)
+    for y in range(1, 10):
+        for x in range(1, 107):
+            c.set(x, y, tone(STEEL, 0.42 - y * 0.03, x, y))
+    c.rect(3, 2, 102, 7, INK)
+    c.rect(1, 1, 106, 1, STEEL[5])
+    for x in (1, 106):
+        c.set(x, 5, STEEL[6])
     c.outline(INK)
     return c
 
@@ -419,7 +662,7 @@ def shuriken_icons():
     full, empty = shuriken(0), Canvas(12, 12)
     for i, p in enumerate(full.px):
         if p[3]:
-            empty.px[i] = rgb("#2c3348") if p != INK else INK
+            empty.px[i] = rgb("#1f2628") if p != INK else INK
     return sheet([full, empty], 2)
 
 

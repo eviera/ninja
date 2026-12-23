@@ -41,6 +41,12 @@ const GRAVITY: f32 = 2.0 * JUMP_HEIGHT / (JUMP_RISE_TIME * JUMP_RISE_TIME);
 // --- Combate ---
 pub const MAX_HP: f32 = 100.0;
 const SLASH_FRAMES: [f32; 5] = [0.025, 0.05, 0.055, 0.05, 0.07];
+/// Cuadro desde el que el corte ya pegó: agacharse, pararse, darse vuelta o tirar lo interrumpe.
+const SLASH_RECOVERY: usize = 3;
+/// Cuadro desde el que se puede encadenar otro corte.
+const SLASH_CHAIN: usize = 4;
+/// Un ataque apretado un poco antes de tiempo sale apenas se puede.
+const ATTACK_BUFFER: f32 = 0.18;
 const THROW_TIME: f32 = 0.2;
 const THROW_COOLDOWN: f32 = 0.18;
 const HURT_TIME: f32 = 0.22;
@@ -71,6 +77,8 @@ pub enum Cut {
     Cross,
     /// Barrido a lo ancho, agachado.
     Low,
+    /// Hacia arriba, para alcanzar a quien esté en una pasarela.
+    Up,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -108,6 +116,7 @@ pub struct Player {
     throwing: f32,
     throw_cooldown: f32,
     attack_buffer: f32,
+    throw_buffer: f32,
     combo: Cut,
     combo_window: f32,
     slash_id: u32,
@@ -146,6 +155,7 @@ impl Player {
             throwing: 0.0,
             throw_cooldown: 0.0,
             attack_buffer: 0.0,
+            throw_buffer: 0.0,
             combo: Cut::Down,
             combo_window: 0.0,
             slash_id: 0,
@@ -186,6 +196,7 @@ impl Player {
             &mut self.throwing,
             &mut self.throw_cooldown,
             &mut self.attack_buffer,
+            &mut self.throw_buffer,
             &mut self.combo_window,
             &mut self.hurt,
             &mut self.landing,
@@ -243,11 +254,32 @@ impl Player {
     }
 
     fn crouch(&mut self, input: Controls, level: &Level) {
-        // Un corte o un lanzamiento termina en la postura en que empezó.
-        let busy = self.slash.is_some() || self.throwing > 0.0;
-        let want = if busy { self.crouching } else { input.down };
-        let stuck = self.crouching && level.overlaps(self.pos, SIZE);
-        self.crouching = self.grounded && !self.is_dead() && (want || stuck);
+        // La postura responde siempre en el acto, aunque haya un corte o un lanzamiento en curso.
+        let before = self.crouching;
+        let stuck = before && level.overlaps(self.pos, SIZE);
+        self.crouching = self.grounded && !self.is_dead() && (input.down || stuck);
+        if self.crouching == before {
+            return;
+        }
+        if self.slash_recovering() {
+            self.end_slash();
+        } else if let Some(slash) = &mut self.slash {
+            // El corte sigue por donde iba, pero en la postura nueva.
+            slash.kind = match slash.kind {
+                _ if self.crouching => Cut::Low,
+                Cut::Low => Cut::Down,
+                kind => kind,
+            };
+        }
+    }
+
+    fn slash_recovering(&self) -> bool {
+        self.slash_frame().is_some_and(|i| i >= SLASH_RECOVERY)
+    }
+
+    fn end_slash(&mut self) {
+        self.slash = None;
+        self.combo_window = 0.3;
     }
 
     fn run(&mut self, input: Controls, dead: bool, dt: f32) {
@@ -264,8 +296,13 @@ impl Player {
         if self.hurt == 0.0 || dead {
             self.vel.x += (target - self.vel.x).clamp(-accel * dt, accel * dt);
         }
-        if input.x != 0.0 && self.slash.is_none() && self.throwing == 0.0 {
-            self.facing = input.x.signum();
+        if input.x != 0.0 && input.x.signum() != self.facing && self.throwing == 0.0 {
+            if self.slash_recovering() {
+                self.end_slash();
+            }
+            if self.slash.is_none() {
+                self.facing = input.x.signum();
+            }
         }
     }
 
@@ -314,22 +351,28 @@ impl Player {
 
     fn fight(&mut self, input: Controls, dt: f32, events: &mut Vec<Event>) {
         if input.attack {
-            self.attack_buffer = 0.15;
+            self.attack_buffer = ATTACK_BUFFER;
+        }
+        if input.throw {
+            self.throw_buffer = ATTACK_BUFFER;
         }
         if let Some(slash) = &mut self.slash {
             slash.t += dt;
             if slash.t >= SLASH_FRAMES.iter().sum() {
-                self.slash = None;
-                self.combo_window = 0.3;
+                self.end_slash();
             }
         }
         if self.hurt > 0.0 || self.is_dead() {
             self.slash = None;
             return;
         }
-        if self.attack_buffer > 0.0 && self.slash.is_none() {
+        if self.attack_buffer > 0.0 && self.slash_frame().is_none_or(|i| i >= SLASH_CHAIN) {
+            if self.slash.is_some() {
+                self.end_slash();
+            }
             self.attack_buffer = 0.0;
             self.combo = match self.combo {
+                _ if input.up => Cut::Up,
                 _ if self.crouching => Cut::Low,
                 Cut::Down if self.combo_window > 0.0 => Cut::Cross,
                 _ => Cut::Down,
@@ -346,7 +389,12 @@ impl Player {
             });
             events.push(Event::Slash);
         }
-        if input.throw && self.slash.is_none() && self.throw_cooldown == 0.0 {
+        let free = self.slash.is_none() || self.slash_recovering();
+        if self.throw_buffer > 0.0 && free && self.throw_cooldown == 0.0 {
+            self.throw_buffer = 0.0;
+            if self.slash.is_some() && self.shurikens > 0 {
+                self.end_slash();
+            }
             if self.shurikens > 0 {
                 if input.x != 0.0 {
                     self.facing = input.x.signum();
@@ -373,15 +421,27 @@ impl Player {
         Some(SLASH_FRAMES.len() - 1)
     }
 
-    /// Zona que corta la katana, solo mientras la estela está activa.
-    pub fn slash_hitbox(&self) -> Option<(u32, Rect)> {
+    /// Zona que cubre la hoja, según el corte.
+    fn blade(&self, cut: Cut) -> Rect {
+        let (back, front, low, high) = match cut {
+            Cut::Down | Cut::Cross => (8.0, 50.0, 0.0, 64.0),
+            Cut::Low => (8.0, 50.0, 0.0, 34.0),
+            Cut::Up => (30.0, 36.0, 34.0, 104.0),
+        };
+        let a = self.pos + Vec2::new(-back * self.facing, low);
+        Rect::from_corners(a, self.pos + Vec2::new(front * self.facing, high))
+    }
+
+    /// Lo que corta la katana, solo mientras la estela está activa.
+    pub fn slash_hitbox(&self) -> Option<(Slash, Rect)> {
         let slash = self.slash?;
-        if !matches!(self.slash_frame()?, 1 | 2) {
-            return None;
-        }
-        let a = self.pos + Vec2::new(-8.0 * self.facing, 0.0);
-        let b = self.pos + Vec2::new(50.0 * self.facing, if slash.kind == Cut::Low { 34.0 } else { 64.0 });
-        Some((slash.id, Rect::from_corners(a, b)))
+        matches!(self.slash_frame()?, 1 | 2).then(|| (slash, self.blade(slash.kind)))
+    }
+
+    /// Lo que la katana desvía. Es más generoso que el corte: cubre casi todo el movimiento.
+    pub fn parry_hitbox(&self) -> Option<Rect> {
+        let slash = self.slash?;
+        (self.slash_frame()? < 4).then(|| self.blade(slash.kind))
     }
 
     /// Devuelve true si el golpe entró.
@@ -451,6 +511,8 @@ impl Player {
         if let (Some(slash), Some(i)) = (self.slash, self.slash_frame()) {
             let clip = match (slash.kind, self.grounded) {
                 (Cut::Low, _) => ninja::CROUCH_SLASH,
+                (Cut::Up, true) => ninja::UP_SLASH,
+                (Cut::Up, false) => ninja::AIR_UP_SLASH,
                 (Cut::Down, true) => ninja::SLASH1,
                 (Cut::Down, false) => ninja::AIR_SLASH1,
                 (Cut::Cross, true) => ninja::SLASH2,

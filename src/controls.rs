@@ -9,11 +9,14 @@ const STICK_DEADZONE: f32 = 0.25;
 #[derive(Resource, Default, Clone, Copy, Debug)]
 pub struct Controls {
     pub x: f32,
+    pub up: bool,
     pub down: bool,
     pub jump_held: bool,
     pub jump: bool,
     pub attack: bool,
     pub throw: bool,
+    /// Hacia dónde correr la cámara, de -1 a 1 en cada eje. No mueve al Ninja.
+    pub look: Vec2,
 }
 
 impl Controls {
@@ -42,27 +45,47 @@ pub fn read(keys: Res<ButtonInput<KeyCode>>, pads: Query<&Gamepad>, mut controls
     let pad_held = |b: &[Pad]| pads.iter().any(|p| p.any_pressed(b.iter().copied()));
     let pad_hit = |b: &[Pad]| pads.iter().any(|p| p.any_just_pressed(b.iter().copied()));
 
+    // Con Shift, las direcciones del teclado mueven la cámara en vez del Ninja.
+    let looking = keys.any_pressed([ShiftLeft, ShiftRight]);
+    let mut look = Vec2::ZERO;
+    if looking {
+        let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| keys.any_pressed(plus) as i32 as f32 - keys.any_pressed(minus) as i32 as f32;
+        look = Vec2::new(
+            axis([ArrowRight, KeyD], [ArrowLeft, KeyA]),
+            axis([ArrowUp, KeyW], [ArrowDown, KeyS]),
+        );
+    }
+    let walk_key = |k: [KeyCode; 2]| !looking && keys.any_pressed(k);
+
     let mut x = 0.0;
-    if keys.any_pressed([ArrowRight, KeyD]) || pad_held(&[Pad::DPadRight]) {
+    if walk_key([ArrowRight, KeyD]) || pad_held(&[Pad::DPadRight]) {
         x += 1.0;
     }
-    if keys.any_pressed([ArrowLeft, KeyA]) || pad_held(&[Pad::DPadLeft]) {
+    if walk_key([ArrowLeft, KeyA]) || pad_held(&[Pad::DPadLeft]) {
         x -= 1.0;
     }
-    let mut down = keys.any_pressed([ArrowDown, KeyS]) || pad_held(&[Pad::DPadDown]);
+    let mut up = walk_key([ArrowUp, KeyW]) || pad_held(&[Pad::DPadUp]);
+    let mut down = walk_key([ArrowDown, KeyS]) || pad_held(&[Pad::DPadDown]);
     for pad in &pads {
         let stick = pad.left_stick();
         if stick.x.abs() > STICK_DEADZONE && x == 0.0 {
             // Un poco de margen: a tres cuartos del recorrido ya corre a fondo.
             x = (stick.x / 0.75).clamp(-1.0, 1.0);
         }
-        // Tiene que apuntar claramente hacia abajo, para no agacharse al correr en diagonal.
+        // Tiene que apuntar claramente hacia arriba o abajo, para no confundirse al correr en diagonal.
+        up |= stick.y > 0.5 && stick.y > stick.x.abs();
         down |= stick.y < -0.5 && -stick.y > stick.x.abs();
+        // Sin salto al salir de la zona muerta: la cámara arranca despacio.
+        let right = pad.right_stick();
+        let push = ((right.length() - STICK_DEADZONE) / (0.95 - STICK_DEADZONE)).clamp(0.0, 1.0);
+        look += right.normalize_or_zero() * push;
     }
+    controls.look = look.clamp(Vec2::NEG_ONE, Vec2::ONE);
     controls.x = x;
+    controls.up = up;
     controls.down = down;
-    controls.jump_held = keys.any_pressed([Space, KeyZ, ArrowUp, KeyW]) || pad_held(&[Pad::South]);
-    controls.jump |= keys.any_just_pressed([Space, KeyZ, ArrowUp, KeyW]) || pad_hit(&[Pad::South]);
+    controls.jump_held = keys.any_pressed([Space, KeyZ]) || pad_held(&[Pad::South]);
+    controls.jump |= keys.any_just_pressed([Space, KeyZ]) || pad_hit(&[Pad::South]);
     controls.attack |= keys.any_just_pressed([KeyJ, KeyX]) || pad_hit(&[Pad::West]);
     controls.throw |= keys.any_just_pressed([KeyK, KeyC]) || pad_hit(&[Pad::East, Pad::RightTrigger, Pad::RightTrigger2]);
 

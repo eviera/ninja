@@ -54,6 +54,15 @@ fn drive(
     }
     // Cada tanto se agacha un momento, para ver esa postura con sus dos ataques.
     let beat = time.elapsed_secs() % 3.0;
+    // Y a mitad de camino corta hacia arriba.
+    if (1.6..1.65).contains(&beat) {
+        controls.up = true;
+        controls.attack = true;
+    }
+    // Y mira para abajo un rato, con la cámara.
+    if (2.0..2.8).contains(&beat) {
+        controls.look = Vec2::NEG_Y;
+    }
     if beat < 0.9 {
         controls.down = true;
         controls.x = 0.0;

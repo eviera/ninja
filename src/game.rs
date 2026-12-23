@@ -7,13 +7,17 @@ use crate::{
     guard::{self, Guard},
     level::{Level, TILE},
     objects::{self, Barrel, Crate, Goo},
-    player::{self, Player},
+    player::{self, Cut, Player},
 };
 
 /// Pasos de simulación por segundo.
 pub const TICK_RATE: f64 = 120.0;
 const SHURIKEN_SPEED: f32 = 430.0;
 const SHURIKEN_LIFE: f32 = 1.1;
+/// Apenas más rápida que el Ninja corriendo: se puede saltar, esquivar agachado o cortar con la katana.
+const BULLET_SPEED: f32 = 212.5;
+const BULLET_LIFE: f32 = 3.0;
+const BULLET_DAMAGE: f32 = 15.0;
 const KATANA_DAMAGE: i32 = 2;
 const SHURIKEN_DAMAGE: i32 = 1;
 
@@ -39,6 +43,8 @@ pub enum Fx {
     Hit(Vec2, f32),
     GuardDown(Vec2, f32),
     Clink(Vec2, f32),
+    /// Bala cortada en el aire por la katana.
+    BulletCut(Vec2, f32),
     CrateBroken(Vec2),
     BarrelHit(Vec2),
     Explosion(Vec2),
@@ -52,6 +58,14 @@ pub struct Shuriken {
     pub prev: Vec2,
     pub dir: f32,
     pub age: f32,
+}
+
+#[derive(Component)]
+pub struct Bullet {
+    pub pos: Vec2,
+    pub prev: Vec2,
+    pub dir: f32,
+    age: f32,
 }
 
 /// Entidades que se borran al reiniciar el nivel.
@@ -78,6 +92,7 @@ impl Plugin for GamePlugin {
                         step_player,
                         step_guards,
                         step_shurikens,
+                        step_bullets,
                         slash_things,
                         objects::step_crates,
                         objects::step_barrels,
@@ -106,8 +121,8 @@ fn spawn_actors(mut commands: Commands, level: Res<Level>) {
 
 fn populate(commands: &mut Commands, level: &Level) {
     commands.spawn((Player::new(level.start), Transient));
-    for &pos in &level.guards {
-        commands.spawn((Guard::new(pos), Transient));
+    for &(kind, pos) in &level.guards {
+        commands.spawn((Guard::new(kind, pos), Transient));
     }
     for &corner in &level.crates {
         commands.spawn((Crate::new(corner), Transient));
@@ -167,7 +182,9 @@ fn remember_positions(
     mut stars: Query<&mut Shuriken>,
     mut crates: Query<&mut Crate>,
     mut goo: Query<&mut Goo>,
+    mut bullets: Query<&mut Bullet>,
 ) {
+    bullets.iter_mut().for_each(|mut b| b.prev = b.pos);
     crates.iter_mut().for_each(|mut c| c.prev = c.pos);
     goo.iter_mut().for_each(|mut g| g.prev = g.pos);
     players.iter_mut().for_each(|mut p| p.prev = p.pos);
@@ -209,14 +226,25 @@ fn step_guards(
     mut guards: Query<&mut Guard>,
     mut stop: ResMut<Hitstop>,
     mut fx: MessageWriter<Fx>,
+    mut commands: Commands,
 ) {
     let target = (!player.is_dead()).then_some(player.pos);
     let mut events = Vec::new();
     for mut guard in &mut guards {
         guard.step(target, &level, time.delta_secs(), &mut events);
-        events.drain(..).for_each(|e| {
+        for e in events.drain(..) {
+            if e == guard::Event::Shoot {
+                let pos = guard.pos + Vec2::new(16.0 * guard.facing, guard::MUZZLE_HEIGHT);
+                let bullet = Bullet {
+                    pos,
+                    prev: pos,
+                    dir: guard.facing,
+                    age: 0.0,
+                };
+                commands.spawn((bullet, Transient));
+            }
             fx.write(Fx::Guard(e, guard.pos));
-        });
+        }
         if let Some(area) = guard.strike_hitbox()
             && !area.intersect(player.hitbox()).is_empty()
         {
@@ -264,6 +292,52 @@ fn step_shurikens(
     }
 }
 
+/// Las balas chocan contra paredes y cajas, y harían explotar un balde si le dieran.
+fn step_bullets(
+    level: Res<Level>,
+    time: Res<Time>,
+    mut player: Single<&mut Player>,
+    mut bullets: Query<(Entity, &mut Bullet)>,
+    mut barrels: Query<&mut Barrel>,
+    mut stop: ResMut<Hitstop>,
+    mut fx: MessageWriter<Fx>,
+    mut commands: Commands,
+) {
+    for (entity, mut bullet) in &mut bullets {
+        bullet.age += time.delta_secs();
+        bullet.pos.x += bullet.dir * BULLET_SPEED * time.delta_secs();
+        let area = Rect::from_center_size(bullet.pos, Vec2::new(8.0, 4.0));
+        let touches = |r: Rect| !r.intersect(area).is_empty();
+        if player.parry_hitbox().is_some_and(touches) {
+            fx.write(Fx::BulletCut(bullet.pos, bullet.dir));
+            stop.0 = stop.0.max(0.04);
+        } else if !player.is_dead() && touches(player.hitbox()) {
+            // Durante la invulnerabilidad la atraviesa sin gastarse.
+            let mut hurt = Vec::new();
+            if !player.take_damage(BULLET_DAMAGE, bullet.pos.x - bullet.dir * 20.0, &mut hurt) {
+                continue;
+            }
+            stop.0 = 0.06;
+            for e in hurt {
+                fx.write(Fx::Player(e, player.pos, player.facing));
+            }
+        } else if let Some(mut barrel) = barrels.iter_mut().find(|b| !b.is_lit() && touches(b.hitbox())) {
+            barrel.light(objects::FUSE, &mut fx);
+        } else if level.solid_at(bullet.pos) {
+            fx.write(Fx::Clink(bullet.pos, bullet.dir));
+        } else if bullet.age < BULLET_LIFE {
+            continue;
+        }
+        commands.entity(entity).despawn();
+    }
+}
+
+/// Entre el Ninja y un enemigo de arriba no puede haber un piso macizo; una pasarela sí.
+fn open_above(level: &Level, from: Vec2, target: Vec2) -> bool {
+    let steps = ((target.y - from.y) / 8.0) as i32;
+    (0..=steps).all(|i| !level.solid_at(Vec2::new(target.x, from.y + 8.0 * i as f32)))
+}
+
 fn slash_things(
     player: Single<&Player>,
     mut level: ResMut<Level>,
@@ -274,13 +348,16 @@ fn slash_things(
     mut fx: MessageWriter<Fx>,
     mut commands: Commands,
 ) {
-    let Some((id, area)) = player.slash_hitbox() else { return };
+    let Some((slash, area)) = player.slash_hitbox() else { return };
     let touches = |r: Rect| !r.intersect(area).is_empty();
     for mut guard in &mut guards {
-        if guard.is_dead() || guard.last_slash == id || !touches(guard.hitbox()) {
+        if guard.is_dead() || guard.last_slash == slash.id || !touches(guard.hitbox()) {
             continue;
         }
-        guard.last_slash = id;
+        if slash.kind == Cut::Up && !open_above(&level, player.pos + Vec2::Y * 30.0, guard.pos) {
+            continue;
+        }
+        guard.last_slash = slash.id;
         let at = guard.center() + Vec2::new(-6.0 * player.facing, 6.0);
         let killed = strike(&mut guard, KATANA_DAMAGE, player.facing, at, &mut fx);
         stop.0 = if killed { 0.09 } else { 0.055 };
